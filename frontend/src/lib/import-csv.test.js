@@ -78,6 +78,19 @@ describe('strict import-boundary unit normalization', () => {
     expect(parsed.workouts[0].vol).toBe(1108.5)
   })
 
+  it('seeds merged weight suggestions from converted work sets, not heavier warm-ups', () => {
+    const parsed = parseWorkoutCSV([
+      'Date,Exercise,Weight,Weight Unit,Reps,Set Type',
+      '2026-01-01,Bench Press,225,lb,5,Warm-up',
+      '2026-01-01,Bench Press,60,kg,5,Working',
+    ].join('\n'), { unit: 'kg' })
+    const state = { unit: 'kg', workouts: [], bodyweight: [], customEx: [], exWeights: {} }
+
+    expect(parsed.workouts[0].entries[0].topW).toBe(60)
+    expect(mergeImport(state, parsed)).toMatchObject({ added: 1 })
+    expect(state.exWeights['0025']).toEqual({ w: 60, d: '2026-01-01' })
+  })
+
   it('reads both FitNotes iOS weight columns per row and rejects contradictions', () => {
     const parsed = parseWorkoutCSV([
       'Date,Exercise,Kind,Weight (kg),Weight (lbs),Reps',
@@ -166,6 +179,30 @@ describe('strict import-boundary unit normalization', () => {
     expect(parsed.workouts).toEqual([])
     expect(parsed.unsafeRows).toBe(3)
   })
+
+  it('rejects duplicate columns that map to the same semantic weight field', () => {
+    const parsed = parseWorkoutCSV([
+      'Date,Exercise,Weight kg,Weight (kg),Reps',
+      '2026-01-01,Bench Press,60,61,5',
+    ].join('\n'), { unit: 'kg' })
+    expect(parsed).toEqual({ error: 'ambiguous-header' })
+  })
+
+  it('rejects structurally malformed CSV with an unclosed quote', () => {
+    const parsed = parseWorkoutCSV('Date,Exercise,Weight kg,Reps\n2026-01-01,"Bench Press,60,5', { unit: 'kg' })
+    expect(parsed).toEqual({ error: 'malformed' })
+  })
+
+  it('rejects contradictory time fields but keeps seconds precedence when equivalent', () => {
+    const parsed = parseWorkoutCSV([
+      'Date,Exercise,Category,Duration Seconds,Duration',
+      '2026-01-01,Plank,Abs,60,2',
+      '2026-01-02,Plank,Abs,60,1',
+    ].join('\n'), { unit: 'kg' })
+    expect(parsed.unsafeRows).toBe(1)
+    expect(parsed.unsafeReasons).toContain('Duration fields contradict each other')
+    expect(setsOf(parsed)).toEqual([{ mode: 'time', sec: 60, w: 0, done: true }])
+  })
 })
 
 describe('body-weight unit provenance', () => {
@@ -195,6 +232,18 @@ describe('body-weight unit provenance', () => {
     ].join('\n'), { unit: 'kg' })
     expect(parsed.bodyweight.map(b => b.w)).toEqual([70, 69.9])
     expect(parsed.unsafeRows).toBe(1)
+  })
+
+  it('preserves diagnostics when every body-weight row is unsafe', () => {
+    const parsed = parseImport([
+      'Date,Weight,Weight Unit',
+      '2026-01-01,70,stone',
+    ].join('\n'), { unit: 'kg' })
+    expect(parsed).toMatchObject({
+      kind: 'bodyweight', destinationUnit: 'kg', bodyweight: [], unsafeRows: 1,
+      unsafeReasons: ['Positive weight has an unknown or blank unit'],
+    })
+    expect(canConfirmImport(parsed, 'kg')).toBe(false)
   })
 })
 

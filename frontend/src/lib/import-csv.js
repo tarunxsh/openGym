@@ -47,6 +47,7 @@ export function parseCSV(text) {
       row = []
     } else field += c
   }
+  if (quoted) throw new Error('malformed-csv')
   row.push(field)
   if (row.some(x => x !== '')) rows.push(row)
   return rows
@@ -85,7 +86,10 @@ function mapHeader(header) {
   header.forEach((h, i) => {
     const n = norm(h)
     for (const [field, names] of COLUMNS) {
-      if (map[field] === undefined && names.includes(n)) { map[field] = i; return }
+      if (!names.includes(n)) continue
+      if (map[field] !== undefined && field !== 'note') map.ambiguous = true
+      else if (map[field] === undefined) map[field] = i
+      return
     }
   })
   return map
@@ -363,9 +367,11 @@ const KM = { m: 0.001, km: 1, cm: 0.00001, in: 0.0000254, ft: 0.0003048, yd: 0.0
 export function parseWorkoutCSV(text, { unit = 'kg' } = {}) {
   unit = normalizeWeightUnit(unit)
   if (!unit) return { error: 'invalid-unit' }
-  const rows = parseCSV(text)
+  let rows
+  try { rows = parseCSV(text) } catch (e) { return { error: 'malformed' } }
   if (rows.length < 2) return { error: 'empty' }
   const map = mapHeader(rows[0])
+  if (map.ambiguous) return { error: 'ambiguous-header' }
   const source = detectSource(rows[0])
   const dateCol = map.date !== undefined ? 'date' : map.startTime !== undefined ? 'startTime' : null
   if (!dateCol || map.exercise === undefined) return { error: 'unrecognised' }
@@ -426,7 +432,12 @@ export function parseWorkoutCSV(text, { unit = 'kg' } = {}) {
       unsafe('Duration seconds must be a finite non-negative number'); continue
     }
     const secs = secondsRaw ?? 0
-    const mins = secs > 0 ? Math.round(secs / 60 * 10) / 10 : toMinutes(cell(r, 'time'))
+    const timeCell = cell(r, 'time')
+    const timeMins = toMinutes(timeCell)
+    if (secs > 0 && timeCell && Number.isFinite(timeMins) && Math.abs(secs - timeMins * 60) > 1) {
+      unsafe('Duration fields contradict each other'); continue
+    }
+    const mins = secs > 0 ? Math.round(secs / 60 * 10) / 10 : timeMins
     if (!Number.isFinite(mins) || mins < 0) { unsafe('Duration must be a finite non-negative number'); continue }
     const explicitDistanceRaw = rawNum(cell(r, 'distanceKm'))
     const genericDistanceRaw = rawNum(cell(r, 'distance'))
@@ -594,9 +605,11 @@ export function parseBodyweight(text, { unit = 'kg' } = {}) {
       add(when, rawNum(val[1]), rowUnit, new Date(dt[1]).getTime() || null)
     }
   } else {
-    const rows = parseCSV(s)
+    let rows
+    try { rows = parseCSV(s) } catch (e) { return { error: 'malformed' } }
     if (rows.length < 2) return { error: 'empty' }
     const map = mapHeader(rows[0])
+    if (map.ambiguous) return { error: 'ambiguous-header' }
     const dCol = map.date ?? map.startTime
     if ((map.weightKg === undefined && map.weightLb === undefined && map.weight === undefined)
       || dCol === undefined) return { error: 'unrecognised' }
@@ -614,15 +627,15 @@ export function parseBodyweight(text, { unit = 'kg' } = {}) {
     }
   }
 
-  if (!out.size) return { error: 'unrecognised' }
   const fileUnit = sawLb && !sawKg ? 'lb' : sawKg && !sawLb ? 'kg' : ''
   const mixedUnits = sawLb && sawKg
   const dates = [...out.keys()].sort()
+  if (!out.size && !unsafeRows) return { error: 'unrecognised' }
   return {
     kind: 'bodyweight', source: s.includes('HKQuantityTypeIdentifierBodyMass') ? 'Apple Health' : null,
     bodyweight: dates.map(d => ({ d, w: out.get(d).w, t: out.get(d).t || new Date(d).getTime() })),
     destinationUnit: unit, fileUnit, mixedUnits, converted, unsafeRows, unsafeReasons,
-    from: dates[0], to: dates[dates.length - 1],
+    from: dates[0] || null, to: dates[dates.length - 1] || null,
   }
 }
 
@@ -655,7 +668,7 @@ export function mergeImport(S, parsed) {
   S.workouts = [...S.workouts, ...fresh].sort((a, b) => (a.d < b.d ? -1 : 1))
   // seed the weight suggestions from the newest imported set of each lift
   fresh.forEach(w => w.entries.forEach(e => {
-    const mx = Math.max(0, ...e.sets.map(s => s.w || 0), e.topW || 0)
+    const mx = e.topW || 0
     if (mx > 0) { const cur = S.exWeights[e.id]; if (!cur || w.d >= cur.d) S.exWeights[e.id] = { w: mx, d: w.d } }
   }))
   return { added: fresh.length, skipped: parsed.workouts.length - fresh.length }

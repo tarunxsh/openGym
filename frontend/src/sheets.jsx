@@ -146,6 +146,7 @@ function ImportSummary({ parsed, close }) {
     : parsed.workouts.filter(w => st.workouts.some(x => x.d === w.d)).length
   const fresh = (isBW ? parsed.bodyweight.length : parsed.workouts.length) - have
   const previewCurrent = canConfirmImport(parsed, st.unit)
+  const staleUnit = parsed.destinationUnit !== st.unit
 
   const doImport = () => {
     if (!canConfirmImport(parsed, S().unit)) {
@@ -163,9 +164,9 @@ function ImportSummary({ parsed, close }) {
 
   return <>
     <h3>{parsed.source ? t('Import from {0}', parsed.source) : t('Import history')}</h3>
-    <div className="muted small" style={{ marginBottom: 12 }}>
+    {parsed.from && <div className="muted small" style={{ marginBottom: 12 }}>
       {parsed.from === parsed.to ? fmtDate(parsed.from, true) : fmtDate(parsed.from, true) + ' – ' + fmtDate(parsed.to, true)}
-    </div>
+    </div>}
 
     <div className="tiles" style={{ textAlign: 'left' }}>
       {isBW ? <>
@@ -190,6 +191,9 @@ function ImportSummary({ parsed, close }) {
     {parsed.unsafeRows > 0 && <div className="small" style={{ color: 'var(--yellow)', marginBottom: 10 }}>
       {parsed.unsafeRows} · {parsed.unsafeReasons.join('; ')}
     </div>}
+    {staleUnit && <div className="small" style={{ color: 'var(--yellow)', marginBottom: 10 }}>
+      {t('Your profile unit changed from {0} to {1}. Select the file again to recalculate its weights.', parsed.destinationUnit, st.unit)}
+    </div>}
     {have > 0 && <div className="small dim" style={{ marginBottom: 10 }}>
       {t('{0} days already have data here and will be left alone.', have)}
     </div>}
@@ -210,7 +214,7 @@ function ImportSummary({ parsed, close }) {
     </>}
 
     <Button variant="primary" onClick={doImport} disabled={!fresh || !previewCurrent}>
-      {fresh && previewCurrent ? t('Import') : t('Nothing new to import')}
+      {staleUnit ? t('Select the file again') : fresh && previewCurrent ? t('Import') : t('Nothing new to import')}
     </Button>
     <div style={{ height: 8 }} />
     <Button variant="ghost" className="dim" onClick={close}>{t('Cancel')}</Button>
@@ -226,7 +230,7 @@ export function importFromApp(file, onDone) {
     catch (e) { toast(t('Could not read that file')); return }
     if (parsed.error === 'empty') { toast(t('That file is empty')); return }
     if (parsed.error) { toast(t("That file's columns aren't recognised — see the docs for supported apps.")); return }
-    if (parsed.kind === 'bodyweight' ? !parsed.bodyweight.length : !parsed.workouts.length) {
+    if ((parsed.kind === 'bodyweight' ? !parsed.bodyweight.length : !parsed.workouts.length) && !parsed.unsafeRows) {
       toast(t('Nothing to import from that file')); return
     }
     ui().openSheet(close => <ImportSummary parsed={parsed} close={close} />)
