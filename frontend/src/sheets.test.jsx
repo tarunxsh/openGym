@@ -54,6 +54,16 @@ describe('import preview safety diagnostics', () => {
     expect([...host.querySelectorAll('button')].find(button => /nothing new/i.test(button.textContent)).disabled).toBe(true)
   })
 
+  it('previews an invalid-date candidate as unsafe and disables confirmation', () => {
+    const host = openImport([
+      'Date,Exercise,Weight kg,Reps',
+      'not-a-date,Bench Press,60,5',
+    ].join('\n'))
+
+    expect(host.textContent).toContain('Date must be recognised')
+    expect([...host.querySelectorAll('button')].find(button => /nothing new/i.test(button.textContent)).disabled).toBe(true)
+  })
+
   it('shows representative reasons and disables confirmation for an all-unsafe body-weight file', () => {
     const host = openImport([
       'Date,Weight,Weight Unit',

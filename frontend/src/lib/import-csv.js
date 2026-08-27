@@ -395,7 +395,8 @@ export function parseWorkoutCSV(text, { unit = 'kg' } = {}) {
     const r = rows[i]
     const name = cell(r, 'exercise')
     const when = parseWhen(cell(r, dateCol))
-    if (!name || !when) { skipped++; continue }
+    if (!name) { skipped++; continue }
+    if (!when) { unsafe('Date must be recognised'); continue }
 
     // Unit provenance is row-scoped. A positive generic weight without an exact unit is
     // unsafe; Strong is the sole compatibility exception because its recognised export has
@@ -434,7 +435,10 @@ export function parseWorkoutCSV(text, { unit = 'kg' } = {}) {
     const secs = secondsRaw ?? 0
     const timeCell = cell(r, 'time')
     const timeMins = toMinutes(timeCell)
-    if (secs > 0 && timeCell && Number.isFinite(timeMins) && Math.abs(secs - timeMins * 60) > 1) {
+    if (timeCell && (!Number.isFinite(timeMins) || timeMins < 0)) {
+      unsafe('Duration must be a finite non-negative number'); continue
+    }
+    if (secs > 0 && timeCell && Math.abs(secs - timeMins * 60) > 1) {
       unsafe('Duration fields contradict each other'); continue
     }
     const mins = secs > 0 ? Math.round(secs / 60 * 10) / 10 : timeMins

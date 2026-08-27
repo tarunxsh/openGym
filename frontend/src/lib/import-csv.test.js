@@ -193,15 +193,60 @@ describe('strict import-boundary unit normalization', () => {
     expect(parsed).toEqual({ error: 'malformed' })
   })
 
-  it('rejects contradictory time fields but keeps seconds precedence when equivalent', () => {
+  it('rejects a malformed populated duration companion even when seconds are valid', () => {
+    const parsed = parseWorkoutCSV([
+      'Date,Exercise,Category,Duration Seconds,Duration',
+      '2026-01-01,Plank,Abs,60,bogus',
+    ].join('\n'), { unit: 'kg' })
+
+    expect(parsed.workouts).toEqual([])
+    expect(parsed.unsafeRows).toBe(1)
+    expect(parsed.unsafeReasons).toEqual(['Duration must be a finite non-negative number'])
+  })
+
+  it('rejects a negative populated duration companion even when seconds are valid', () => {
+    const parsed = parseWorkoutCSV([
+      'Date,Exercise,Category,Duration Seconds,Duration',
+      '2026-01-01,Plank,Abs,60,-1',
+    ].join('\n'), { unit: 'kg' })
+
+    expect(parsed.workouts).toEqual([])
+    expect(parsed.unsafeRows).toBe(1)
+    expect(parsed.unsafeReasons).toEqual(['Duration must be a finite non-negative number'])
+  })
+
+  it('keeps seconds precedence when populated duration fields agree', () => {
+    const parsed = parseWorkoutCSV([
+      'Date,Exercise,Category,Duration Seconds,Duration',
+      '2026-01-01,Plank,Abs,60,1',
+    ].join('\n'), { unit: 'kg' })
+
+    expect(parsed.unsafeRows).toBe(0)
+    expect(setsOf(parsed)).toEqual([{ mode: 'time', sec: 60, w: 0, done: true }])
+  })
+
+  it('rejects contradictory populated duration fields', () => {
     const parsed = parseWorkoutCSV([
       'Date,Exercise,Category,Duration Seconds,Duration',
       '2026-01-01,Plank,Abs,60,2',
-      '2026-01-02,Plank,Abs,60,1',
     ].join('\n'), { unit: 'kg' })
+
+    expect(parsed.workouts).toEqual([])
     expect(parsed.unsafeRows).toBe(1)
-    expect(parsed.unsafeReasons).toContain('Duration fields contradict each other')
-    expect(setsOf(parsed)).toEqual([{ mode: 'time', sec: 60, w: 0, done: true }])
+    expect(parsed.unsafeReasons).toEqual(['Duration fields contradict each other'])
+  })
+
+  it('reports an invalid-date candidate as unsafe and prevents confirmation when all rows are unsafe', () => {
+    const parsed = parseWorkoutCSV([
+      'Date,Exercise,Weight kg,Reps',
+      'not-a-date,Bench Press,60,5',
+    ].join('\n'), { unit: 'kg' })
+
+    expect(parsed).toMatchObject({
+      workouts: [], skipped: 1, unsafeRows: 1,
+      unsafeReasons: ['Date must be recognised'],
+    })
+    expect(canConfirmImport(parsed, 'kg')).toBe(false)
   })
 })
 
