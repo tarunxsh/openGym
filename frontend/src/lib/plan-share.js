@@ -24,6 +24,7 @@ const CUSTOM_KEYS = new Set(['id', 'n', 'bp', 'desc'])
 const BODY_PARTS = new Set(BODYPARTS)
 
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
+const catalogueExercise = id => own(EXIDX, id) ? EXIDX[id] : null
 const object = v => !!v && typeof v === 'object' && !Array.isArray(v)
 const finite = v => typeof v === 'number' && Number.isFinite(v)
 const integer = v => finite(v) && Number.isInteger(v)
@@ -80,7 +81,7 @@ function cleanEx(e, customById) {
   if (mode === 'reps' && e.bodyweight != null && e.bodyweight !== isBodyweightEq(e.id)) o.bodyweight = e.bodyweight
   if (e.side && mode === 'reps') o.side = true
   if (e.prog) o.prog = e.prog
-  if (e.inc > 0) o.inc = e.inc
+  if (mode !== 'cardio' && e.inc > 0) o.inc = e.inc
   if (mode === 'reps' && e.repsMin != null) o.repsMin = e.repsMin
   if (mode === 'reps' && e.repsMax != null) o.repsMax = e.repsMax
   if (e.sg) o.sg = e.sg
@@ -170,7 +171,7 @@ export function parsePlan(raw, destinationUnit) {
   const customEx = data.customEx.map(c => {
     assertKeys(c, CUSTOM_KEYS, 'custom exercise')
     const id = assertString(c.id, 'custom exercise id')
-    if (customIds.has(id) || EXIDX[id]) fail('duplicate or colliding custom exercise id')
+    if (customIds.has(id) || catalogueExercise(id)) fail('duplicate or colliding custom exercise id')
     customIds.add(id)
     const n = assertString(c.n, 'custom exercise name')
     const bp = assertString(c.bp, 'custom exercise body part')
@@ -203,7 +204,7 @@ export function parsePlan(raw, destinationUnit) {
       const exId = assertString(input.id, 'exercise id')
       if (!integer(input.sets) || input.sets < 1) fail('invalid exercise sets')
       const custom = customById.get(exId)
-      const catalogue = EXIDX[exId]
+      const catalogue = catalogueExercise(exId)
       const mode = input.mode == null ? ((custom?.bp === 'cardio' || catalogue?.bp === 'cardio') ? 'cardio' : 'reps') : input.mode
       if (!['reps', 'time', 'cardio'].includes(mode)) fail('invalid exercise mode')
       const common = new Set(['id', 'sets', 'mode', 'prog', 'sg', 'note'])
@@ -322,7 +323,7 @@ export function mergePlan(s, bundle, { schedule, destinationUnit } = {}) {
     if (same) { exIdMap.set(c.id, same.id); return }
     const nid = uid()
     exIdMap.set(c.id, nid)
-    s.customEx.push({ id: nid, n: c.n, bp: c.bp, ...(c.desc ? { desc: c.desc } : {}) })
+    s.customEx.push({ id: nid, n: c.n, bp: c.bp, ...(c.desc ? { desc: c.desc } : {}), custom: true, eq: 'custom' })
   })
   const ridMap = new Map()
   bundle.routines.forEach(r => {

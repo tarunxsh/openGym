@@ -40,12 +40,11 @@ const valid = overrides => ({
 })
 
 const expectRejectedWithoutMutation = raw => {
-  const destination = { routines: [{ id: 'local', name: 'Local', ex: [] }], customEx: [], week: { 2: 'local' }, dayPlan: { '2026-08-27': 'local' } }
+  const destination = { unit: 'kg', routines: [{ id: 'local', name: 'Local', ex: [] }], customEx: [], week: { 2: 'local' }, dayPlan: { '2026-08-27': 'local' } }
   const before = structuredClone(destination)
-  expect(() => {
-    const parsed = parsePlan(raw, 'kg')
-    mergePlan(destination, parsed, { schedule: true, destinationUnit: 'kg' })
-  }).toThrow()
+  let rejection
+  try { parsePlan(raw, 'kg') } catch (error) { rejection = error }
+  if (!rejection) throw new Error('Expected parser rejection')
   expect(destination).toEqual(before)
 }
 
@@ -87,6 +86,16 @@ describe('plan-share v1 wire contract', () => {
     expect(back.routines[0].ex[0]).toMatchObject({ weight: 100, inc: 2.5 })
   })
 
+  it('omits stale cardio increments from canonical output while retaining timed increments', () => {
+    const state = stateFixture()
+    state.routines[0].ex[4].inc = 5
+
+    const wire = buildPlanBundle(state, 'Plan')
+    expect(wire.routines[0].ex[3]).toMatchObject({ mode: 'time', inc: 5 })
+    expect(wire.routines[0].ex[4]).toEqual({ id: 'c-cardio', sets: 4, mode: 'cardio', min: 3, speed: 9.5 })
+    expect(parsePlan(wire, 'kg').routines[0].ex[4]).toEqual(wire.routines[0].ex[4])
+  })
+
   it('accepts only safe legacy unit paths', () => {
     const { unit: ignoredUnit, ...weightless } = valid({ routines: [{ id: 'r', name: 'R', ex: [
       { id: '0025', sets: 3, mode: 'reps', reps: 5, weight: 0 },
@@ -122,6 +131,10 @@ describe('plan-share v1 wire contract', () => {
     for (const key of ['workouts', 'bodyweight', 'active', '_ts', 'dayPlan', 'exNotes', 'settings', 'programmes', 'cycles', 'media']) {
       expectRejectedWithoutMutation({ ...valid(), [key]: [] })
     }
+  })
+
+  it('does not mistake a merge precondition failure for parser rejection', () => {
+    expect(() => expectRejectedWithoutMutation(valid())).toThrow(/expected parser rejection/i)
   })
 
   it('rejects nested unknown/private fields, duplicate identities and invalid schedule references', () => {
@@ -170,6 +183,21 @@ describe('plan-share v1 wire contract', () => {
     expect(parsed.routines[0].ex.map(e => [e.id, e.mode])).toEqual([['0025', 'reps'], ['c', 'cardio'], ['0025', 'reps']])
   })
 
+  it('resolves catalogue membership by exact own key for prototype-named ids', () => {
+    const parsed = parsePlan(valid({
+      routines: [{ id: 'r', name: 'R', ex: [
+        { id: '0025', sets: 3, mode: 'reps', reps: 5 },
+        { id: 'hasOwnProperty', sets: 2, mode: 'reps', reps: 8 },
+        { id: 'toString', sets: 1, mode: 'reps', reps: 10 },
+        { id: 'constructor', sets: 1, mode: 'reps', reps: 12 },
+      ] }],
+      customEx: [{ id: 'hasOwnProperty', n: 'Prototype press', bp: 'chest' }],
+    }), 'kg')
+
+    expect(parsed.dropped).toBe(2)
+    expect(parsed.routines[0].ex.map(e => e.id)).toEqual(['0025', 'hasOwnProperty'])
+  })
+
   it('exports minimal custom definitions and rejects excluded custom metadata', () => {
     const wire = buildPlanBundle(stateFixture(), 'Plan')
     expect(Object.keys(wire.customEx[0])).toEqual(['id', 'n', 'bp', 'desc'])
@@ -193,12 +221,13 @@ describe('plan merge identity and conflicts', () => {
     const state = destination()
     const weekBefore = structuredClone(state.week)
     const dayBefore = structuredClone(state.dayPlan)
+    const customBefore = structuredClone(state.customEx)
     const first = mergePlan(state, parsed, { schedule: false, destinationUnit: 'kg' })
     expect(state.routines.slice(1).map(r => r.name)).toEqual(['Push', 'Pull'])
     expect(new Set(state.routines.slice(1).map(r => r.id)).size).toBe(2)
     expect(state.routines[1].ex.map(e => e.id)).toEqual(['0025', '0025', '0001', '0025', 'local-c'])
     expect(state.customEx).toHaveLength(1)
-    expect(state.customEx[0].desc).toBe('Keep local')
+    expect(state.customEx).toEqual(customBefore)
     expect(state.week).toEqual(weekBefore)
     expect(state.dayPlan).toEqual(dayBefore)
     expect(first.routineIdMap).toMatchObject({ r1: state.routines[1].id, r2: state.routines[2].id })
@@ -209,6 +238,25 @@ describe('plan merge identity and conflicts', () => {
     expect(state.dayPlan).toEqual(dayBefore)
     expect(state.routines).toHaveLength(5)
     expect(state.customEx).toHaveLength(1)
+  })
+
+  it('derives receiver-local markers only when creating a custom exercise', () => {
+    const raw = valid({
+      customEx: [{ id: 'source-custom', n: 'Shared press', bp: 'chest', desc: 'Portable setup' }],
+      routines: [{ id: 'r', name: 'R', ex: [{ id: 'source-custom', sets: 3, mode: 'reps', reps: 8 }] }],
+    })
+    expect(Object.keys(raw.customEx[0])).toEqual(['id', 'n', 'bp', 'desc'])
+
+    const state = destination()
+    const merged = mergePlan(state, parsePlan(raw, 'kg'), { schedule: false, destinationUnit: 'kg' })
+    expect(state.customEx.find(ex => ex.id === merged.customIdMap['source-custom'])).toEqual({
+      id: merged.customIdMap['source-custom'],
+      n: 'Shared press',
+      bp: 'chest',
+      desc: 'Portable setup',
+      custom: true,
+      eq: 'custom',
+    })
   })
 
   it('rejects source custom name/body-part conflicts and a stale preview before mutation', () => {
