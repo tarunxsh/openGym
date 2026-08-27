@@ -202,6 +202,13 @@ describe('e1rmSeries / best1RM', () => {
 })
 
 describe('is1RMRecord', () => {
+  it('fails closed without an exact exercise identity', () => {
+    const entry = { sets: [{ w: 100, r: 5, done: true }] }
+    expect(is1RMRecord({ unit: 'kg', workouts: [] }, null, entry)).toBeNull()
+    expect(is1RMRecord({ unit: 'kg', workouts: [] }, undefined, entry)).toBeNull()
+    expect(is1RMRecord({ unit: 'kg', workouts: [] }, '', entry)).toBeNull()
+  })
+
   it('flags a session that beats every previous estimate', () => {
     const rec = is1RMRecord(S, 'bench', { id: 'bench', sets: [{ w: 95, r: 5, done: true }] })
     expect(rec).toEqual({ est: 110.8, w: 95, r: 5, prev: 105 })

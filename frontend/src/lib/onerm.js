@@ -128,6 +128,7 @@ export function best1RM(S, exId, formula = DEFAULT_FORMULA) {
 // Did this workout beat every estimate that came before it? Used for the finish summary,
 // so it compares against history that does not yet contain `w`.
 export function is1RMRecord(S, exId, entry, formula = DEFAULT_FORMULA) {
+  if (exId == null || exId === '') return null
   const entries = Array.isArray(entry) ? entry : [entry]
   const now = bestSetOfEntries(entries, formula, { unit: S?.unit })
   if (!now) return null
