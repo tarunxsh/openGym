@@ -88,6 +88,27 @@ describe('bestSetOf', () => {
     expect(bestSetOf({ id: 'p', sets: [{ sec: 60, w: 20, done: true }] })).toBeNull()
   })
 
+  it('uses the authoritative per-row mode for mixed and stale timed data', () => {
+    const mixed = { id: 'x', target: { mode: 'time' }, sets: [
+      { phase: 'work', mode: 'reps', w: 80, r: 5, done: true },
+      { phase: 'work', mode: 'time', w: 200, r: 5, sec: 60, done: true },
+    ] }
+    expect(bestSetOf(mixed)).toEqual({ est: 93.3, w: 80, r: 5 })
+    expect(bestSetOf({ id: 'x', target: { mode: 'time' }, sets: [
+      { phase: 'work', w: 200, r: 5, sec: 60, done: true },
+    ] })).toBeNull()
+  })
+
+  it('fails closed for explicitly incompatible or invalid units', () => {
+    const entry = { id: 'x', sets: [
+      { w: 80, r: 5, done: true, unit: 'kg' },
+      { w: 200, r: 5, done: true, unit: 'lb' },
+      { w: 300, r: 5, done: true, unit: 'stones' },
+    ] }
+    expect(bestSetOf(entry, undefined, { unit: 'kg' })).toEqual({ est: 93.3, w: 80, r: 5 })
+    expect(bestSetOf(entry, undefined, { unit: 'lb' })).toEqual({ est: 233.3, w: 200, r: 5 })
+  })
+
   it('survives a missing or empty entry', () => {
     expect(bestSetOf(null)).toBeNull()
     expect(bestSetOf({ sets: [] })).toBeNull()
@@ -122,6 +143,62 @@ describe('e1rmSeries / best1RM', () => {
     expect(best1RM({ workouts: [] }, 'bench')).toBeNull()
     expect(best1RM({}, 'bench')).toBeNull()
   })
+
+  it('aggregates duplicate occurrences once per workout and sorts valid timestamps stably', () => {
+    const workouts = [
+      { d: '2026-01-03', start: 30, entries: [
+        { id: 'bench', sets: [{ w: 80, r: 5, done: true }] },
+        { id: 'bench', sets: [{ w: 100, r: 5, done: true }] },
+      ] },
+      { d: '2026-01-01', start: 10, entries: [{ id: 'bench', sets: [{ w: 90, r: 5, done: true }] }] },
+      { d: '2026-01-02', start: 10, entries: [{ id: 'bench', sets: [{ w: 95, r: 5, done: true }] }] },
+      { d: 'not-a-date', entries: [{ id: 'bench', sets: [{ w: 300, r: 5, done: true }] }] },
+    ]
+    const pts = e1rmSeries({ unit: 'kg', workouts }, 'bench')
+    expect(pts.map(p => [p.t, p.d, p.w])).toEqual([
+      [10, '2026-01-01', 90],
+      [10, '2026-01-02', 95],
+      [30, '2026-01-03', 100],
+    ])
+  })
+
+  it('inherits the profile unit for unstamped history and skips foreign stamped history', () => {
+    const workouts = [
+      { d: '2026-01-01', start: 1, entries: [{ id: 'bench', sets: [{ w: 80, r: 5, done: true }] }] },
+      { d: '2026-01-02', start: 2, unit: 'lb', entries: [{ id: 'bench', sets: [{ w: 200, r: 5, done: true }] }] },
+      { d: '2026-01-03', start: 3, unit: 'kilograms', entries: [{ id: 'bench', sets: [{ w: 90, r: 5, done: true }] }] },
+    ]
+    expect(e1rmSeries({ unit: 'kg', workouts }, 'bench').map(p => p.w)).toEqual([80, 90])
+  })
+
+  it('recognizes legacy weight_unit stamps and rejects foreign values', () => {
+    const workouts = [
+      { d: '2026-01-01', start: 1, weight_unit: 'lb', entries: [{ id: 'bench', sets: [{ w: 200, r: 5, done: true }] }] },
+      { d: '2026-01-02', start: 2, weight_unit: 'kg', entries: [{ id: 'bench', sets: [{ w: 80, r: 5, done: true }] }] },
+    ]
+    expect(e1rmSeries({ unit: 'kg', workouts }, 'bench').map(p => p.w)).toEqual([80])
+  })
+
+  it('falls back to the date for empty or non-numeric start values', () => {
+    const starts = [null, '', '   ', false, undefined, 'bad']
+    const workouts = starts.map((start, index) => ({
+      d: `2026-01-0${index + 1}`,
+      start,
+      entries: [{ id: 'bench', sets: [{ w: 80 + index, r: 5, done: true }] }],
+    }))
+    expect(e1rmSeries({ unit: 'kg', workouts }, 'bench').map(p => p.t)).toEqual(
+      workouts.map(workout => new Date(workout.d).getTime()),
+    )
+  })
+
+  it('omits missing or non-string fallback dates instead of coercing them to epoch', () => {
+    const workouts = [null, false, true, '', '   '].map(d => ({
+      d,
+      start: 'bad',
+      entries: [{ id: 'bench', sets: [{ w: 80, r: 5, done: true }] }],
+    }))
+    expect(e1rmSeries({ unit: 'kg', workouts }, 'bench')).toEqual([])
+  })
 })
 
 describe('is1RMRecord', () => {
@@ -144,6 +221,14 @@ describe('is1RMRecord', () => {
   it('says nothing for a timed or unfinished entry', () => {
     expect(is1RMRecord(S, 'plank', { id: 'plank', sets: [{ sec: 90, done: true }] })).toBeNull()
     expect(is1RMRecord(S, 'bench', { id: 'bench', sets: [{ w: 200, r: 5, done: false }] })).toBeNull()
+  })
+
+  it('aggregates duplicate active occurrences into one raw record comparison', () => {
+    const entries = [
+      { id: 'bench', sets: [{ w: 90, r: 5, done: true }] },
+      { id: 'bench', sets: [{ w: 100, r: 5, done: true }] },
+    ]
+    expect(is1RMRecord(S, 'bench', entries)).toEqual({ est: 116.7, w: 100, r: 5, prev: 105 })
   })
 })
 
