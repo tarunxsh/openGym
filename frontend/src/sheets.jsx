@@ -809,7 +809,7 @@ function PlanTools({ close }) {
     const f = ev.target.files[0]; ev.target.value = ''; if (!f) return
     const rd = new FileReader()
     rd.onload = () => {
-      try { const bundle = parsePlan(rd.result); close(); planImportSheet(bundle) }
+      try { const bundle = parsePlan(rd.result, st.unit); close(); planImportSheet(bundle) }
       catch (e) { toast(t('Import failed: {0}', e.message)) }
     }
     rd.readAsText(f)
@@ -835,9 +835,12 @@ function PlanTools({ close }) {
 export const planImportSheet = bundle => ui().openSheet(close => <PlanImport bundle={bundle} close={close} />)
 
 function PlanImport({ bundle, close }) {
+  const destinationUnit = useStore(s => s.S.unit)
   const [schedule, setSchedule] = useState(false)
+  const staleUnit = destinationUnit !== bundle.destinationUnit
   const apply = () => {
-    update(s => mergePlan(s, bundle, { schedule }))
+    if (staleUnit) { toast(t('Import failed: {0}', t('The weight unit changed after preview. Open the file again.'))); return }
+    update(s => mergePlan(s, bundle, { schedule, destinationUnit }))
     close()
     toast(t('Added {0} routines to your plan', bundle.routineCount))
     nav('/plan')
@@ -851,7 +854,19 @@ function PlanImport({ bundle, close }) {
         ? ' · ' + t(bundle.scheduledDays === 1 ? 'scheduled on {0} day' : 'scheduled on {0} days', bundle.scheduledDays)
         : ''}
     </div>
-    <div className="dim small" style={{ marginBottom: 14, lineHeight: 1.4 }}>{t('These are added as new routines — nothing you already have is changed.')}</div>
+    {bundle.sourceUnit && bundle.sourceUnit !== bundle.destinationUnit && <div className="small" style={{ color: 'var(--orange)', marginBottom: 14, lineHeight: 1.4 }}>
+      {t('The file is in {0} and your profile is in {1} — weights will be converted.', bundle.sourceUnit, bundle.destinationUnit)}
+    </div>}
+    {!bundle.sourceUnit && <div className="small dim" style={{ marginBottom: 14, lineHeight: 1.4 }}>
+      {t('The file does not say which unit it uses — numbers are imported as they are.')}
+    </div>}
+    {staleUnit && <div className="small" style={{ color: 'var(--yellow)', marginBottom: 14, lineHeight: 1.4 }}>
+      {t('The weight unit changed after preview. Open the file again.')}
+    </div>}
+    <div className="dim small" style={{ marginBottom: 14, lineHeight: 1.4 }}>
+      {t('These are added as new routines — nothing you already have is changed.')}
+      {' ' + t('Importing the same file again adds another copy.')}
+    </div>
     {bundle.dropped > 0 && <div className="small" style={{ color: 'var(--yellow)', marginBottom: 14, lineHeight: 1.4 }}>
       {t(bundle.dropped === 1
         ? '{0} exercise in the file isn’t in your library and was left out.'
@@ -861,7 +876,7 @@ function PlanImport({ bundle, close }) {
       <div><div className="tt" style={{ fontSize: 15 }}>{t('Use this weekly schedule')}</div><div className="small dim">{t('Replaces your current Mon–Sun assignments.')}</div></div>
       <Switch checked={schedule} onChange={setSchedule} />
     </div>}
-    <Button variant="primary" onClick={apply}>{t('Add to my plan')}</Button>
+    <Button variant="primary" onClick={apply} disabled={staleUnit}>{t('Add to my plan')}</Button>
     <div style={{ height: 8 }} />
     <Button variant="ghost" className="dim" onClick={close}>{t('Cancel')}</Button>
   </>

@@ -8,50 +8,86 @@
 //  2. A clean, printable page (Save as PDF) where a single exercise never splits across
 //     a page break — each exercise, and each routine that fits, stays in one place.
 
-import { EXIDX, isBodyweightEq } from './exercises.js'
+import { BODYPARTS, EXIDX, isBodyweightEq } from './exercises.js'
 import { modeOf, fmtSec, isBw, isPerSide, sideReps, MAX_PLANNED_WARMUPS } from './history.js'
 import { uid, todayISO, DAYN, fmtNum, exCount } from './format.js'
 import { t, exerciseNameFor } from './i18n-core.js'
 
 const PLAN_FMT = 1
 const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0]   // Mon-first, matching the Plan screen
+const UNITS = new Set(['kg', 'lb'])
+const PROGRESSIONS = new Set(['off', 'linear', 'greyskull', 'double', 'time'])
+const ROOT_KEYS = new Set(['opengym_plan', 'exported', 'name', 'unit', 'weightUnit', 'week', 'routines', 'customEx'])
+const ROUTINE_KEYS = new Set(['id', 'name', 'emoji', 'prog', 'ex'])
+const EX_KEYS = new Set(['id', 'sets', 'mode', 'reps', 'weight', 'bodyweight', 'side', 'inc', 'repsMin', 'repsMax', 'sec', 'min', 'speed', 'prog', 'sg', 'note', 'warmupSets', 'intensifier'])
+const CUSTOM_KEYS = new Set(['id', 'n', 'bp', 'desc'])
+const BODY_PARTS = new Set(BODYPARTS)
+
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
+const object = v => !!v && typeof v === 'object' && !Array.isArray(v)
+const finite = v => typeof v === 'number' && Number.isFinite(v)
+const integer = v => finite(v) && Number.isInteger(v)
+const trimmed = v => typeof v === 'string' ? v.trim() : null
+const fail = message => { throw new Error(t(message)) }
+const assertKeys = (value, allowed, kind) => {
+  if (!object(value)) fail(`invalid ${kind}`)
+  const unknown = Object.keys(value).find(k => !allowed.has(k))
+  if (unknown) fail(`${kind} contains unsupported field “${unknown}”`)
+}
+const assertString = (value, kind) => {
+  if (typeof value !== 'string' || !value.trim()) fail(`invalid ${kind}`)
+  return value.trim()
+}
+const assertProgression = (value, kind) => {
+  if (value != null && !PROGRESSIONS.has(value)) fail(`invalid ${kind} progression`)
+}
+
+function canonicalUnit(value) {
+  if (value === 'lbs') return 'lb'
+  return UNITS.has(value) ? value : null
+}
+
+function isoDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const date = new Date(value + 'T00:00:00Z')
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value
+}
+
+function convertLoad(value, sourceUnit, destinationUnit) {
+  if (!value || !sourceUnit || sourceUnit === destinationUnit) return value
+  const kg = sourceUnit === 'lb' ? value * 0.45359237 : value
+  const converted = destinationUnit === 'lb' ? kg / 0.45359237 : kg
+  return Math.round(converted * 10) / 10
+}
 
 // Keep only the meaningful config fields, so the file stays small and readable.
-function cleanEx(e) {
-  const o = { id: e.id, sets: e.sets }
-  const mode = modeOf(e)
+function cleanEx(e, customById) {
+  const custom = customById.get(e.id)
+  const mode = ['reps', 'time', 'cardio'].includes(e.mode)
+    ? e.mode
+    : (custom?.bp === 'cardio' ? 'cardio' : modeOf(e))
+  const o = { id: e.id, sets: e.sets, mode }
   if (mode === 'cardio') {
     if (e.min != null) o.min = e.min
     if (e.speed != null) o.speed = e.speed
   } else if (mode === 'time') {
-    // Written out even though 'reps' is the fallback for a non-cardio id: a plan file that
-    // dropped the mode would turn a 45-second plank into a 45-rep one at the other end.
-    o.mode = 'time'
     if (e.sec != null) o.sec = e.sec
     if (e.weight) o.weight = e.weight
   } else {
     if (e.reps != null) o.reps = e.reps
     if (e.weight) o.weight = e.weight
   }
-  // How the exercise is logged travels too (issues #31/#32) — the bodyweight flag only when
-  // it disagrees with the catalogue, since agreeing is what the other end already assumes.
-  if (e.bodyweight != null && e.bodyweight !== isBodyweightEq(e.id)) o.bodyweight = e.bodyweight
-  // Only on reps work — `side` counts reps, and a timed hold has none to split.
-  if (e.side && mode !== 'time' && mode !== 'cardio') o.side = true
-  // Progression settings travel with the plan — a shared Greyskull routine that arrives
-  // without its rule is just a list of weights.
+  if (mode === 'reps' && e.bodyweight != null && e.bodyweight !== isBodyweightEq(e.id)) o.bodyweight = e.bodyweight
+  if (e.side && mode === 'reps') o.side = true
   if (e.prog) o.prog = e.prog
   if (e.inc > 0) o.inc = e.inc
-  if (e.repsMin != null) o.repsMin = e.repsMin
-  if (e.repsMax != null) o.repsMax = e.repsMax
+  if (mode === 'reps' && e.repsMin != null) o.repsMin = e.repsMin
+  if (mode === 'reps' && e.repsMax != null) o.repsMax = e.repsMax
   if (e.sg) o.sg = e.sg
-  if (e.note) o.note = e.note
-  const warm = cleanWarmupSets(e.warmupSets)
+  if (e.note) o.note = e.note.trim().slice(0, 500)
+  const warm = mode === 'cardio' ? 0 : cleanWarmupSets(e.warmupSets)
   if (warm) o.warmupSets = warm
-  // Drop-sets and rest-pause are part of how the exercise is prescribed, not a logging detail.
-  // Without this a shared "3x5 with a double drop" arrived at the other end as a plain 3x5,
-  // silently — parsePlan's `dropped` counter only tracks exercises it cannot resolve at all.
-  const intens = cleanIntensifier(e.intensifier)
+  const intens = mode === 'reps' ? cleanIntensifier(e.intensifier) : null
   if (intens) o.intensifier = intens
   return o
 }
@@ -59,7 +95,7 @@ function cleanEx(e) {
 /** Clamped the same way buildSets clamps it on the way out — the stepper showed a hand-edited
  *  plan file's "999" verbatim, because the clamp only happened when the rows were built. */
 function cleanWarmupSets(v) {
-  const n = Math.round(Number(v)) || 0
+  const n = finite(v) ? Math.round(v) : 0
   return n > 0 ? Math.min(MAX_PLANNED_WARMUPS, n) : 0
 }
 
@@ -68,26 +104,38 @@ function cleanWarmupSets(v) {
 function cleanIntensifier(x) {
   const type = x && x.type
   if (type === 'dropset') {
-    return { type, count: Math.max(1, Math.round(Number(x.count)) || 1), pct: Math.max(5, Math.round(Number(x.pct)) || 20) }
+    return { type, count: Math.max(1, Math.round(x.count) || 1), pct: Math.max(5, Math.round(x.pct) || 20) }
   }
   if (type === 'restpause') {
-    return { type, totalReps: Math.max(1, Math.round(Number(x.totalReps)) || 1), restSec: Math.max(5, Math.round(Number(x.restSec)) || 15) }
+    return { type, totalReps: Math.max(1, Math.round(x.totalReps) || 1), restSec: Math.max(5, Math.round(x.restSec) || 15) }
   }
   return null
 }
 
 /** Build the shareable bundle: every routine, the week schedule, referenced customs. */
 export function buildPlanBundle(S, name) {
+  const unit = canonicalUnit(S.unit)
+  if (!unit) fail('invalid plan unit')
+  const customById = new Map((S.customEx || []).map(c => [c.id, c]))
   const routines = (S.routines || []).map(r => ({
-    id: r.id, name: r.name, emoji: r.emoji, ...(r.prog ? { prog: r.prog } : {}), ex: (r.ex || []).map(cleanEx)
+    id: r.id,
+    name: trimmed(r.name) || '',
+    ...(r.emoji ? { emoji: r.emoji } : {}),
+    ...(r.prog ? { prog: r.prog } : {}),
+    ex: (r.ex || []).map(e => cleanEx(e, customById))
   }))
-  const usedIds = new Set(routines.flatMap(r => r.ex.map(e => e.id)))
-  const customEx = (S.customEx || [])
-    .filter(c => usedIds.has(c.id))
-    .map(c => ({ id: c.id, n: c.n, bp: c.bp, ...(c.desc ? { desc: c.desc } : {}) }))
+  const customEx = []
+  const seenCustom = new Set()
+  routines.forEach(r => r.ex.forEach(e => {
+    const c = customById.get(e.id)
+    if (!c || seenCustom.has(c.id)) return
+    seenCustom.add(c.id)
+    const desc = trimmed(c.desc)
+    customEx.push({ id: c.id, n: trimmed(c.n) || '', bp: c.bp, ...(desc ? { desc: desc.slice(0, 1000) } : {}) })
+  }))
   const week = {}
   WEEK_ORDER.forEach(d => { if (S.week?.[d]) week[d] = S.week[d] })
-  return { opengym_plan: PLAN_FMT, exported: todayISO(), name: name || '', week, routines, customEx }
+  return { opengym_plan: PLAN_FMT, exported: todayISO(), name: trimmed(name) || '', unit, week, routines, customEx }
 }
 
 /**
@@ -99,38 +147,159 @@ export function buildPlanBundle(S, name) {
  * would sit invisibly in the routine and only surface as a blank screen when the routine
  * is trained.
  */
-export function parsePlan(raw) {
-  const data = typeof raw === 'string' ? JSON.parse(raw) : raw
-  if (!data || !data.opengym_plan || !Array.isArray(data.routines)) {
-    throw new Error(t('this isn’t an openGym plan file'))
-  }
-  const customEx = (Array.isArray(data.customEx) ? data.customEx : []).filter(c => c && c.id)
-  const known = new Set(customEx.map(c => c.id))
+export function parsePlan(raw, destinationUnit) {
+  let data
+  try { data = typeof raw === 'string' ? JSON.parse(raw) : raw } catch (e) { fail('this isn’t an openGym plan file') }
+  assertKeys(data, ROOT_KEYS, 'plan')
+  if (data.opengym_plan !== PLAN_FMT) fail('this isn’t a supported openGym plan file')
+  if (!UNITS.has(destinationUnit)) fail('invalid destination unit')
+  if (!Array.isArray(data.routines) || !object(data.week) || !Array.isArray(data.customEx)) fail('this isn’t an openGym plan file')
+  if (own(data, 'exported') && !isoDate(data.exported)) fail('invalid exported date')
+  if (own(data, 'name') && typeof data.name !== 'string') fail('invalid plan name')
+
+  const hasUnit = own(data, 'unit')
+  const hasAlias = own(data, 'weightUnit')
+  const unit = hasUnit && UNITS.has(data.unit) ? data.unit : null
+  const alias = hasAlias ? canonicalUnit(data.weightUnit) : null
+  if ((hasUnit && !unit) || (hasAlias && !alias)) fail('invalid plan unit')
+  if (unit && alias && unit !== alias) fail('conflicting plan units')
+  const sourceUnit = unit || alias
+
+  const customIds = new Set()
+  const customNames = new Set()
+  const customEx = data.customEx.map(c => {
+    assertKeys(c, CUSTOM_KEYS, 'custom exercise')
+    const id = assertString(c.id, 'custom exercise id')
+    if (customIds.has(id) || EXIDX[id]) fail('duplicate or colliding custom exercise id')
+    customIds.add(id)
+    const n = assertString(c.n, 'custom exercise name')
+    const bp = assertString(c.bp, 'custom exercise body part')
+    if (!BODY_PARTS.has(bp)) fail('invalid custom exercise body part')
+    const identity = `${n.toLowerCase()}\u0000${bp}`
+    if (customNames.has(identity)) fail('custom exercise name/body-part conflict')
+    customNames.add(identity)
+    let desc
+    if (own(c, 'desc')) {
+      if (typeof c.desc !== 'string') fail('invalid custom exercise description')
+      desc = c.desc.trim().slice(0, 1000)
+    }
+    return { id, n, bp, ...(desc ? { desc } : {}) }
+  })
+  const customById = new Map(customEx.map(c => [c.id, c]))
+  const routineIds = new Set()
+  const referencedCustom = new Set()
   let dropped = 0
-  const routines = data.routines.filter(r => r && Array.isArray(r.ex)).map(r => ({
-    ...r,
-    ex: r.ex.filter(e => {
-      const ok = !!e && (known.has(e.id) || !!EXIDX[e.id])
-      if (!ok) dropped++
-      return ok
-    }).map(e => {
-      // The exercises pass through as written, so the two fields that carry numbers into the
-      // planner get the same clamps on the way in that they get on the way out.
-      const warm = cleanWarmupSets(e.warmupSets)
-      const intens = cleanIntensifier(e.intensifier)
-      const { warmupSets, intensifier, ...rest } = e
-      return { ...rest, ...(warm ? { warmupSets: warm } : {}), ...(intens ? { intensifier: intens } : {}) }
+  const routines = data.routines.map(r => {
+    assertKeys(r, ROUTINE_KEYS, 'routine')
+    const id = assertString(r.id, 'routine id')
+    if (routineIds.has(id)) fail('duplicate routine id')
+    routineIds.add(id)
+    if (typeof r.name !== 'string' || !Array.isArray(r.ex)) fail('invalid routine')
+    if (own(r, 'emoji') && typeof r.emoji !== 'string') fail('invalid routine emoji')
+    assertProgression(r.prog, 'routine')
+    const ex = []
+    r.ex.forEach(input => {
+      assertKeys(input, EX_KEYS, 'exercise occurrence')
+      const exId = assertString(input.id, 'exercise id')
+      if (!integer(input.sets) || input.sets < 1) fail('invalid exercise sets')
+      const custom = customById.get(exId)
+      const catalogue = EXIDX[exId]
+      const mode = input.mode == null ? ((custom?.bp === 'cardio' || catalogue?.bp === 'cardio') ? 'cardio' : 'reps') : input.mode
+      if (!['reps', 'time', 'cardio'].includes(mode)) fail('invalid exercise mode')
+      const common = new Set(['id', 'sets', 'mode', 'prog', 'sg', 'note'])
+      const applicable = mode === 'reps'
+        ? new Set([...common, 'reps', 'weight', 'bodyweight', 'side', 'inc', 'repsMin', 'repsMax', 'warmupSets', 'intensifier'])
+        : mode === 'time'
+          ? new Set([...common, 'sec', 'weight', 'inc', 'warmupSets'])
+          : new Set([...common, 'min', 'speed'])
+      const incompatible = Object.keys(input).find(k => !applicable.has(k))
+      if (incompatible) fail(`field “${incompatible}” is not valid for ${mode} exercise`)
+      assertProgression(input.prog, 'exercise')
+      if (own(input, 'sg') && (typeof input.sg !== 'string' || !input.sg.trim())) fail('invalid superset id')
+      let note
+      if (own(input, 'note')) {
+        if (typeof input.note !== 'string') fail('invalid exercise note')
+        note = input.note.trim().slice(0, 500)
+      }
+      const out = { id: exId, sets: input.sets, mode }
+      if (mode === 'reps') {
+        if (own(input, 'reps') && (!integer(input.reps) || input.reps < 1)) fail('invalid exercise reps')
+        if (own(input, 'weight') && (!finite(input.weight) || input.weight < 0)) fail('invalid exercise weight')
+        if (own(input, 'bodyweight') && typeof input.bodyweight !== 'boolean') fail('invalid bodyweight flag')
+        if (own(input, 'side') && input.side !== true) fail('invalid per-side flag')
+        if (own(input, 'inc') && (!finite(input.inc) || input.inc <= 0)) fail('invalid progression increment')
+        for (const key of ['repsMin', 'repsMax']) if (own(input, key) && (!integer(input[key]) || input[key] < 1)) fail(`invalid ${key}`)
+        if (own(input, 'reps')) out.reps = input.reps
+        if (input.weight > 0) out.weight = convertLoad(input.weight, sourceUnit, destinationUnit)
+        if (own(input, 'bodyweight')) out.bodyweight = input.bodyweight
+        if (input.side) out.side = true
+        if (input.inc > 0) out.inc = convertLoad(input.inc, sourceUnit, destinationUnit)
+        if (own(input, 'repsMin')) out.repsMin = input.repsMin
+        if (own(input, 'repsMax')) out.repsMax = input.repsMax
+      } else if (mode === 'time') {
+        if (!integer(input.sec) || input.sec < 1) fail('invalid exercise seconds')
+        if (own(input, 'weight') && (!finite(input.weight) || input.weight < 0)) fail('invalid exercise weight')
+        if (own(input, 'inc') && (!finite(input.inc) || input.inc <= 0)) fail('invalid progression increment')
+        out.sec = input.sec
+        if (input.weight > 0) out.weight = convertLoad(input.weight, sourceUnit, destinationUnit)
+        if (input.inc > 0) out.inc = input.inc
+      } else {
+        if (!finite(input.min) || input.min <= 0 || !finite(input.speed) || input.speed < 0) fail('invalid cardio prescription')
+        out.min = input.min
+        out.speed = input.speed
+      }
+      if (input.prog) out.prog = input.prog
+      if (input.sg) out.sg = input.sg
+      if (note) out.note = note
+      if (own(input, 'warmupSets') && !finite(input.warmupSets)) fail('invalid warm-up count')
+      const warm = cleanWarmupSets(input.warmupSets)
+      if (warm) out.warmupSets = warm
+      if (own(input, 'intensifier')) {
+        if (!object(input.intensifier)) fail('invalid intensifier')
+        const type = input.intensifier.type
+        if (type === 'dropset' || type === 'restpause') {
+          const allowed = type === 'dropset' ? new Set(['type', 'count', 'pct']) : new Set(['type', 'totalReps', 'restSec'])
+          assertKeys(input.intensifier, allowed, 'intensifier')
+          for (const [key, value] of Object.entries(input.intensifier)) if (key !== 'type' && !finite(value)) fail('invalid intensifier value')
+          out.intensifier = cleanIntensifier(input.intensifier)
+        }
+      }
+      if (custom) referencedCustom.add(exId)
+      if (!custom && !catalogue) { dropped++; return }
+      ex.push(out)
     })
-  }))
+    return {
+      id,
+      name: r.name.trim(),
+      ...(r.emoji ? { emoji: r.emoji } : {}),
+      ...(r.prog ? { prog: r.prog } : {}),
+      ex
+    }
+  })
+  customEx.forEach(c => { if (!referencedCustom.has(c.id)) fail('unreferenced custom exercise') })
+  const week = {}
+  for (const [day, routineId] of Object.entries(data.week)) {
+    if (!/^[0-6]$/.test(day) || typeof routineId !== 'string' || !routineIds.has(routineId)) fail('invalid weekly schedule')
+    week[day] = routineId
+  }
+  if (!sourceUnit) {
+    const weighted = routines.some(r => r.ex.some(e => e.weight > 0 || (e.mode === 'reps' && e.inc > 0)))
+    if (weighted) fail('plan has load values but no source unit')
+  }
   return {
-    name: (data.name || '').trim(),
+    opengym_plan: PLAN_FMT,
+    ...(own(data, 'exported') ? { exported: data.exported } : {}),
+    name: own(data, 'name') ? data.name.trim() : '',
+    unit: destinationUnit,
+    week,
     routines,
-    week: data.week || {},
     customEx,
     dropped,
     routineCount: routines.length,
     exerciseCount: routines.reduce((n, r) => n + r.ex.length, 0),
-    scheduledDays: WEEK_ORDER.filter(d => data.week?.[d]).length
+    scheduledDays: WEEK_ORDER.filter(d => week[d]).length,
+    sourceUnit,
+    destinationUnit
   }
 }
 
@@ -141,35 +310,43 @@ export function parsePlan(raw) {
  *  - schedule: optional; when on, the shared week REPLACES yours (days the shared plan
  *    leaves empty become rest days — a half-overwritten week would silently mix two plans)
  */
-export function mergePlan(s, bundle, { schedule } = {}) {
+export function mergePlan(s, bundle, { schedule, destinationUnit } = {}) {
+  if (!UNITS.has(destinationUnit) || bundle.destinationUnit !== destinationUnit || s.unit !== destinationUnit) fail('unit changed since plan preview')
   s.customEx = s.customEx || []
-  const exIdMap = {}
+  s.routines = s.routines || []
+  s.week = s.week || {}
+  const exIdMap = new Map()
   bundle.customEx.forEach(c => {
-    const same = s.customEx.find(x => (x.n || '').toLowerCase() === (c.n || '').toLowerCase() && x.bp === c.bp)
-    if (same) { exIdMap[c.id] = same.id; return }
+    const wantedName = c.n.trim().toLowerCase()
+    const same = s.customEx.find(x => (x.n || '').trim().toLowerCase() === wantedName && x.bp === c.bp)
+    if (same) { exIdMap.set(c.id, same.id); return }
     const nid = uid()
-    exIdMap[c.id] = nid
+    exIdMap.set(c.id, nid)
     s.customEx.push({ id: nid, n: c.n, bp: c.bp, ...(c.desc ? { desc: c.desc } : {}) })
   })
-  const ridMap = {}
+  const ridMap = new Map()
   bundle.routines.forEach(r => {
     const nid = uid()
-    ridMap[r.id] = nid
+    ridMap.set(r.id, nid)
     s.routines.push({
       id: nid,
       name: r.name || t('Shared routine'),
       emoji: r.emoji,
       ...(r.prog ? { prog: r.prog } : {}),
-      ex: (r.ex || []).map(e => ({ ...e, id: exIdMap[e.id] || e.id }))
+      ex: (r.ex || []).map(e => ({ ...e, id: exIdMap.get(e.id) || e.id }))
     })
   })
   if (schedule) {
     WEEK_ORDER.forEach(d => { delete s.week[d] })
     Object.entries(bundle.week || {}).forEach(([d, oldId]) => {
-      if (ridMap[oldId]) s.week[d] = ridMap[oldId]
+      if (ridMap.has(oldId)) s.week[d] = ridMap.get(oldId)
     })
   }
-  return { routines: bundle.routines.length }
+  return {
+    routines: bundle.routines.length,
+    routineIdMap: Object.fromEntries(ridMap),
+    customIdMap: Object.fromEntries(exIdMap)
+  }
 }
 
 /* ------------------------------- printable PDF ------------------------------- */
