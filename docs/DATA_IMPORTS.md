@@ -70,4 +70,26 @@ These field names are supported:
 | `setType` | `set type` |
 | `note` | `comment`, `comments`, `notes`, `note` |
 
+### Units and measurement shapes
+
+CSV and Apple Health imports are normalized once to the profile unit shown in the import
+preview. Supported weight tokens are `kg`, `kgs`, `kilogram`, `kilograms`, `lb`, `lbs`,
+`pound`, and `pounds`. Cross-unit values use `1 lb = 0.45359237 kg` and are rounded to one
+decimal place; values already in the destination unit keep their supplied precision.
+
+FitNotes and Apple Health units are read per row/record, so a file may safely mix kg and lb.
+Hevy's `weight_kg` and Gravl's `Weight (kg)` are explicit kilograms. Strong does not export a
+source unit, so recognized Strong files are assumed to use the current profile unit and the
+preview warns about that assumption. A positive generic `weight` requires a recognized
+`weight unit`; ambiguous, contradictory, negative, non-finite, or unknown-unit rows are skipped
+and reported before confirmation. Existing dates win, so importing the same file twice does not
+duplicate or rewrite history.
+
+Rows with reps remain repetition sets. A duration-only strength movement is stored in seconds;
+rows with distance or explicit cardio metadata retain the cardio minutes/speed shape. Generic
+distance requires a recognized unit (`m`, `km`, `cm`, `in`, `ft`, `yd`, or `mi`). Changing the
+profile unit while a preview is open invalidates that preview and requires selecting the file
+again. This import process never converts existing workouts, body weight, targets, routines, or
+cached exercise weights, and it does not change the separate unit-switching behavior.
+
 

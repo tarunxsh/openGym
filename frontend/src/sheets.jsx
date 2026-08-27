@@ -16,7 +16,7 @@ import { Button, Slider, Switch, Segmented, SelectRow, Row, TextField, MultiSele
 import { glyphOf, GLYPH_GROUPS, DEFAULT_GLYPH } from './lib/glyphs.js'
 import BodyMap from './components/BodyMap.jsx'
 import { exerciseMuscleSnapshot, loadOfWorkouts, MUSCLES, MUSCLE_NAME, normalizeMuscleGroups, hasExplicitMuscleMetadata } from './lib/muscles.js'
-import { parseImport, mergeImport } from './lib/import-csv.js'
+import { canConfirmImport, parseImport, mergeImport } from './lib/import-csv.js'
 import { buildPlanBundle, parsePlan, mergePlan, printPlan } from './lib/plan-share.js'
 import { estimate1RM, best1RM, is1RMRecord, REP_CAP } from './lib/onerm.js'
 import { nextPrescription, applyPrescription, policyFor, defaultIncrement, POLICIES_FOR, POLICY_NAME, POLICY_DESC, MAX_BW_SETS } from './lib/progression.js'
@@ -145,10 +145,16 @@ function ImportSummary({ parsed, close }) {
     ? parsed.bodyweight.filter(b => st.bodyweight.some(x => x.d === b.d)).length
     : parsed.workouts.filter(w => st.workouts.some(x => x.d === w.d)).length
   const fresh = (isBW ? parsed.bodyweight.length : parsed.workouts.length) - have
+  const previewCurrent = canConfirmImport(parsed, st.unit)
 
   const doImport = () => {
+    if (!canConfirmImport(parsed, S().unit)) {
+      toast(t('Nothing to import from that file'))
+      return
+    }
     let res
     update(s => { res = mergeImport(s, parsed) })
+    if (res.error) { toast(t('Nothing to import from that file')); return }
     close()
     toast(isBW
       ? t('{0} weigh-ins imported', res.added)
@@ -178,8 +184,11 @@ function ImportSummary({ parsed, close }) {
     </div> : parsed.converted ? <div className="small" style={{ color: 'var(--yellow)', marginBottom: 10 }}>
       {t('The file is in {0} and your profile is in {1} — weights will be converted.', parsed.fileUnit, st.unit)}
     </div> : null}
-    {!isBW && !parsed.fileUnit && !parsed.mixedUnits && <div className="small dim" style={{ marginBottom: 10 }}>
+    {parsed.assumedUnit && <div className="small dim" style={{ marginBottom: 10 }}>
       {t('The file does not say which unit it uses — numbers are imported as they are.')}
+    </div>}
+    {parsed.unsafeRows > 0 && <div className="small" style={{ color: 'var(--yellow)', marginBottom: 10 }}>
+      {parsed.unsafeRows} · {parsed.unsafeReasons.join('; ')}
     </div>}
     {have > 0 && <div className="small dim" style={{ marginBottom: 10 }}>
       {t('{0} days already have data here and will be left alone.', have)}
@@ -200,8 +209,8 @@ function ImportSummary({ parsed, close }) {
       </div>
     </>}
 
-    <Button variant="primary" onClick={doImport} disabled={!fresh}>
-      {fresh ? t('Import') : t('Nothing new to import')}
+    <Button variant="primary" onClick={doImport} disabled={!fresh || !previewCurrent}>
+      {fresh && previewCurrent ? t('Import') : t('Nothing new to import')}
     </Button>
     <div style={{ height: 8 }} />
     <Button variant="ghost" className="dim" onClick={close}>{t('Cancel')}</Button>

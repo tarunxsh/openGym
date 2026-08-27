@@ -104,7 +104,7 @@ describe('invented exercises get a body part from their name', () => {
   })
 
   it('still prefers an explicit category column when the file has one', () => {
-    const head = 'Date,Exercise,Category,Weight,Reps'
+    const head = 'Date,Exercise,Category,Weight kg,Reps'
     const r = parseWorkoutCSV([head, '2025-10-09,Some Invented Lift,Shoulders,40,10'].join('\n'), { unit: 'kg' })
     expect(r.customEx[0].bp).toBe('shoulders')
   })

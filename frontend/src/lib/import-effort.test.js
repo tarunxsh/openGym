@@ -5,7 +5,7 @@ import { setLabel, effortOf } from './history.js'
 // Headers as the real exports write them, trimmed to the columns that matter here.
 const HEVY = 'title,start_time,end_time,exercise_title,set_index,set_type,weight_kg,reps,rpe'
 const STRONG = 'Date,Workout Name,Exercise Name,Set Order,Weight,Reps,Seconds,RPE'
-const FITNOTES = 'Date,Exercise,Category,Weight,Reps,Distance,Distance Unit,Time'
+const FITNOTES = 'Date,Exercise,Category,Weight kg,Reps,Distance,Distance Unit,Time'
 
 const rows = (head, ...lines) => parseWorkoutCSV([head, ...lines].join('\n'), { unit: 'kg' })
 // every set of the first workout, in file order
@@ -30,7 +30,7 @@ describe('importing effort from another app', () => {
   })
 
   it('reads an RIR column when a file has one', () => {
-    const p = rows('Date,Exercise,Weight,Reps,RIR',
+    const p = rows('Date,Exercise,Weight kg,Reps,RIR',
       '2026-01-12,Bench Press,60,10,2',
       '2026-01-12,Bench Press,60,6,0')      // 0 RIR is a real rating: taken to failure
     expect(setsOf(p).map(s => s.rir)).toEqual([2, 0])
@@ -71,7 +71,7 @@ describe('importing effort from another app', () => {
   })
 
   it('keeps one scale per set when a file carries both columns', () => {
-    const p = rows('Date,Exercise,Weight,Reps,RPE,RIR',
+    const p = rows('Date,Exercise,Weight kg,Reps,RPE,RIR',
       '2026-01-12,Bench Press,60,10,8,2')
     const s = setsOf(p)[0]
     expect(s.rir).toBe(2)
