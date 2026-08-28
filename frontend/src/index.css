@@ -362,6 +362,9 @@ h4.sec{
 .wday .dot.ovr{background:var(--orange)}
 .wday .dot.done{background:var(--acc)}
 .wday:active{background:var(--surface-2)}
+.wday.sel .num{outline:2px solid var(--acc);outline-offset:2px;border-radius:50%}
+.wday.today.sel .num{outline-color:var(--orange)}
+.wday.sel{background:color-mix(in srgb,var(--acc) 8%,transparent)}
 .wday.today .num{
   background:var(--acc);color:var(--on-acc);font-weight:600;
   width:31px;height:31px;border-radius:50%;display:flex;align-items:center;

@@ -4,7 +4,7 @@ import { useUI } from './store/useUI.js'
 import { EXDB, EXIDX, BODYPARTS, isCardio, isBodyweightEq, allExercises, equipmentOf, smOf, matchExercise, exOr } from './lib/exercises.js'
 import { activeProfile, exAvailable, ALL_EQUIPMENT, newProfile } from './lib/equipment.js'
 import { fmtDate, fmtNum, fmtVol, fmtDur, durPart, todayISO, uid, exCount, DAYN, MONTHS_LONG, ACCENTS } from './lib/format.js'
-import { lastEntryFor, bestWeightFor, buildSets, effectiveRoutineId, workoutVolume, setsDone, setsDoneActive, lastBW, supersetUnits, unitOf, setLabel, defaultConfig, cleanupSg, modeOf, effortOf, isBw, isPerSide, sideReps, workSetsDone, applyIntensifierPlan, MAX_PLANNED_WARMUPS, NOTE_MAX } from './lib/history.js'
+import { lastEntryFor, bestWeightFor, buildSets, effectiveRoutineId, effectiveRoutineIds, effectiveRoutines, completedRoutineIdsForDate, workoutVolume, setsDone, setsDoneActive, lastBW, supersetUnits, unitOf, setLabel, defaultConfig, cleanupSg, modeOf, effortOf, isBw, isPerSide, sideReps, workSetsDone, applyIntensifierPlan, MAX_PLANNED_WARMUPS, NOTE_MAX } from './lib/history.js'
 import { beep, vibrate } from './lib/sound.js'
 import { t, instrFor, exerciseNameFor, getLang, INSTR_LANGS } from './lib/i18n.js'
 import { nav } from './lib/nav.js'
@@ -870,29 +870,76 @@ function PlanImport({ bundle, close }) {
 /* ============================ day override / assign ============================ */
 function DayOverride({ iso, close }) {
   const st = useStore(s => s.S)
-  const wd = new Date(iso + 'T12:00:00').getDay()
-  const weeklyR = st.routines.find(r => r.id === st.week[wd])
-  const hasOvr = st.dayPlan[iso] !== undefined
-  const effId = effectiveRoutineId(st, iso)
-  const set = v => {
-    update(s => { if (!v) delete s.dayPlan[iso]; else s.dayPlan[iso] = v })
-    close()
-    toast(v === '' ? t('Back to weekly plan') : v === 'rest' ? t('{0} set to rest', fmtDate(iso)) : t('{0} planned for {1}', (st.routines.find(r => r.id === v) || {}).name, fmtDate(iso)))
+  const weeklyIds = effectiveRoutineIds({ ...st, dayPlan: {} }, iso)
+  const hasOvr = Object.prototype.hasOwnProperty.call(st.dayPlan || {}, iso)
+  const current = effectiveRoutineIds(st, iso)
+  const [selected, setSelected] = useState(current)
+  const set = value => {
+    if (value === 'rest') { setSelected([]); return }
+    setSelected(ids => ids.includes(value) ? ids.filter(id => id !== value) : [...ids, value])
   }
+  const apply = () => {
+    update(s => {
+      if (!selected.length) s.dayPlan[iso] = 'rest'
+      else s.dayPlan[iso] = selected
+    })
+    close()
+    toast(selected.length ? t('{0} planned for {1}', selected.map(id => (st.routines.find(r => r.id === id) || {}).name).filter(Boolean).join(' + '), fmtDate(iso)) : t('{0} set to rest', fmtDate(iso)))
+  }
+  const reset = () => { update(s => { delete s.dayPlan[iso] }); close(); toast(t('Back to weekly plan')) }
   return <>
     <h3>{fmtDate(iso, true)}</h3>
-    <div className="muted small" style={{ marginBottom: 12 }}>{t('Weekly plan:')} {weeklyR ? weeklyR.name : t('Rest')}{hasOvr && <span style={{ color: 'var(--orange)' }}> · {t('changed for this day')}</span>}<br />{t('Sick, missed a day or want a different session? Pick what to train instead.')}</div>
+    <div className="muted small" style={{ marginBottom: 12 }}>{t('Weekly plan:')} {weeklyIds.length ? weeklyIds.map(id => (st.routines.find(r => r.id === id) || {}).name).filter(Boolean).join(' + ') : t('Rest')}{hasOvr && <span style={{ color: 'var(--orange)' }}> · {t('changed for this day')}</span>}<br />{t('Sick, missed a day or want a different session? Pick what to train instead.')}</div>
     <div className="list">
       {st.routines.map(r => <div key={r.id} className="item" onClick={() => set(r.id)}>
         <span className="lrow-i"><Icon name={glyphOf(r.emoji)} /></span>
         <div className="grow"><div className="tt">{r.name}</div><div className="ss">{exCount(r.ex.length)}</div></div>
-        {effId === r.id && <Icon name="check" className="accent" />}</div>)}
-      <div className="item" onClick={() => set('rest')}><span className="lrow-i" style={{ background: 'var(--surface-3)' }}><Icon name="moon" /></span><div className="grow"><div className="tt">{t('Rest / skip this day')}</div></div>{effId === null && <Icon name="check" className="accent" />}</div>
-      {hasOvr && <div className="item" onClick={() => set('')}><span className="lrow-i" style={{ background: 'var(--surface-3)' }}><Icon name="reset" /></span><div className="grow"><div className="tt">{t('Back to weekly plan')}</div></div></div>}
+        {selected.includes(r.id) && <Icon name="check" className="accent" />}</div>)}
+      <div className="item" onClick={() => set('rest')}><span className="lrow-i" style={{ background: 'var(--surface-3)' }}><Icon name="moon" /></span><div className="grow"><div className="tt">{t('Rest / skip this day')}</div></div>{selected.length === 0 && <Icon name="check" className="accent" />}</div>
+      <Button variant="primary" onClick={apply}>{t('Save')}</Button>
+      {hasOvr && <Button variant="ghost" className="dim" onClick={reset}>{t('Back to weekly plan')}</Button>}
     </div>
   </>
 }
 export const dayOverrideSheet = iso => ui().openSheet(close => <DayOverride iso={iso} close={close} />)
+
+function DayView({ iso, close }) {
+  const st = useStore(s => s.S)
+  const routines = effectiveRoutines(st, iso)
+  const workouts = (st.workouts || []).filter(w => String(w.d || '').slice(0, 10) === iso && w.routineId)
+  return <>
+    <h3>{fmtDate(iso, true)}</h3>
+    <div className="muted small" style={{ marginBottom: 14 }}>{routines.length ? routines.map(r => r.name).join(' + ') : t('Rest day')}</div>
+    {workouts.length > 0 && <div className="list" style={{ marginBottom: 14 }}>{workouts.map(w => <WorkoutRow key={w.id} w={w} onClick={() => { close(); ui().openSheet(next => <WorkoutDetail w={w} close={next} />) }} />)}</div>}
+    {!routines.length && !workouts.length && <div className="muted small" style={{ marginBottom: 14 }}>{t('Nothing planned or logged for this day.')}</div>}
+    <Button variant="primary" onClick={() => { close(); dayOverrideSheet(iso) }}>{t('Edit day')}</Button>
+  </>
+}
+export function dayViewSheet(iso) {
+  ui().openSheet(close => <DayView iso={iso} close={close} />)
+}
+
+function StartSessions({ iso = todayISO(), close }) {
+  const st = useStore(s => s.S)
+  const routines = effectiveRoutines(st, iso)
+  const done = completedRoutineIdsForDate(st, iso)
+  const firstOpen = routines.find(r => !done.has(r.id))?.id || routines[0]?.id || null
+  const [selected, setSelected] = useState(firstOpen)
+  return <>
+    <h3>{t('Choose a session')}</h3>
+    <div className="muted small" style={{ marginBottom: 12 }}>{fmtDate(iso, true)}</div>
+    <div className="list">
+      {routines.map(r => <div key={r.id} className="item" onClick={() => setSelected(r.id)}>
+        <span className="lrow-i"><Icon name={glyphOf(r.emoji)} /></span>
+        <div className="grow"><div className="tt">{r.name}</div><div className="ss">{exCount(r.ex.length)}</div></div>
+        {done.has(r.id) && <Icon name="check" className="dim" />}
+        {selected === r.id && <Icon name="check" className="accent" />}
+      </div>)}
+    </div>
+    {routines.length ? <Button variant="primary" onClick={() => { close(); startFlow(selected, iso) }}>{t('Start workout')}</Button> : <div className="muted small">{t('No sessions planned for this day.')}</div>}
+  </>
+}
+export const startSessionSheet = (iso = todayISO()) => ui().openSheet(close => <StartSessions iso={iso} close={close} />)
 
 function DayAssign({ day, close }) {
   const st = useStore(s => s.S)
@@ -1019,10 +1066,10 @@ export function WorkoutRow({ w, onClick }) {
 }
 
 /* ============================ workout lifecycle ============================ */
-export function startFlow(routineId) {
-  bwSheet({ required: true, onDone: bw => beginWorkout(routineId, bw) })
+export function startFlow(routineId, requestedISO = null) {
+  bwSheet({ required: true, onDone: bw => beginWorkout(routineId, bw, requestedISO) })
 }
-export function beginWorkout(routineId, bw) {
+export function beginWorkout(routineId, bw, requestedISO = null) {
   const st = S()
   const r = routineId ? st.routines.find(x => x.id === routineId) : null
   // The prescription is applied as the session is built, so you walk up to the bar with the
@@ -1035,7 +1082,7 @@ export function beginWorkout(routineId, bw) {
     return { id: cfg.id, sg: cfg.sg, target: { ...cfg }, plan, sets }
   })
   update(s => {
-    s.active = { id: uid(), d: todayISO(), start: Date.now(), routineId, name: r ? r.name : t('Freestyle'), bw: bw || null, cur: 0, entries }
+    s.active = { id: uid(), d: requestedISO || todayISO(), start: Date.now(), routineId, name: r ? r.name : t('Freestyle'), bw: bw || null, cur: 0, entries }
   })
   useUI.getState().stopRest()
   nav('/workout')
