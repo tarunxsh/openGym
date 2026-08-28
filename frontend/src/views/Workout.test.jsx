@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => {
     topWeightSheet: vi.fn(),
     exercisePicker: vi.fn(),
     exConfigSheet: vi.fn(),
+    phaseSettingsSheet: vi.fn(),
   }
   state.storeSnapshot = () => ({
     S: state.S,
@@ -52,6 +53,7 @@ vi.mock('../sheets.jsx', () => ({
   // sessionNoteSheet during render, so a missing export is a render crash, not a no-op.
   exerciseNoteSheet: vi.fn(),
   sessionNoteSheet: vi.fn(),
+  phaseSettingsSheet: mocks.phaseSettingsSheet,
 }))
 vi.mock('../components/Media.jsx', () => ({ default: () => null }))
 // api.js reads navigator.userAgent at module scope. This file installs its own DOM inside the
@@ -212,6 +214,29 @@ describe('Workout phase-aware set addition', () => {
     expect(rows.filter(row => row.phase === 'warmup').map(row => row.w)).toEqual([50, 75, 87.5])
     expect(rows.filter(row => row.phase === 'work').map(row => row.w)).toEqual([100])
     expect(rows.every(row => row.w > 0 && row.r > 0)).toBe(true)
+  })
+})
+
+describe('Workout phase settings controls', () => {
+  it('renders per-phase numbering and opens the matching settings sheet', async () => {
+    const entry = exercise('bench', [], {
+      sets: [
+        { warmup: true, w: 20, r: 8, done: false },
+        { phase: 'warmup', w: 40, r: 5, done: false },
+        { phase: 'work', w: 60, r: 5, done: false },
+        { w: 60, r: 5, done: false },
+      ],
+    })
+    await mount([entry])
+
+    expect([...container.querySelectorAll('.setrow .n')].map(node => node.textContent)).toEqual(['1', '2', '1', '2'])
+    const warmup = container.querySelector('[aria-label="Warm-up settings"]')
+    const work = container.querySelector('[aria-label="Work settings"]')
+    expect(warmup).toBeTruthy()
+    expect(work).toBeTruthy()
+
+    await act(async () => { warmup.dispatchEvent(new dom.Event('click', { bubbles: true })) })
+    expect(mocks.phaseSettingsSheet).toHaveBeenCalledWith(entry, 'warmup', expect.any(Function))
   })
 })
 

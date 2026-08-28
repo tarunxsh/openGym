@@ -6,6 +6,7 @@ import {
   setType, isDropSet, isRestPauseSet, dropsOf, clustersOf, extraVolumeOf,
   addDrop, addCluster, removeDropAt, removeClusterAt, setDropAt, setClusterAt,
   nextDropWeight, nextBurstReps, splitBurstReps,
+  applyPhaseSettings, phaseWorkWeight, resolvePhaseLoad,
 } from './workout-model.js'
 
 describe('phaseForSet / isWarmupRow', () => {
@@ -230,5 +231,93 @@ describe('modeForSet / modeForEntry stay reps-mode for drop-sets and rest-pause 
   it('an entry mixing straight and drop-set rows still reads as one reps-mode entry', () => {
     const entry = { sets: [{ w: 100, r: 5 }, { type: 'dropset', w: 100, r: 5, drops: [{ w: 80, r: 5 }] }] }
     expect(modeForEntry(entry)).toBe('reps')
+  })
+})
+
+describe('active phase settings', () => {
+  it('rewrites only unfinished work rows and preserves completed rows by identity', () => {
+    const completedWarmup = { phase: 'warmup', warmup: true, w: 20, r: 8, done: true, t: 10 }
+    const completedWork = { phase: 'work', w: 50, r: 5, done: true, t: 20, effort: 2 }
+    const entry = {
+      id: 'bench',
+      target: { mode: 'reps', sets: 2, reps: 5, weight: 50 },
+      sets: [completedWarmup, completedWork, { phase: 'work', w: 50, r: 5, done: false, restSec: 90 }],
+    }
+
+    const updated = applyPhaseSettings(entry, 'work', { sets: 3, reps: 6, weight: 65, restSec: 90 })
+
+    expect(updated.sets[0]).toBe(completedWarmup)
+    expect(updated.sets[1]).toBe(completedWork)
+    expect(updated.sets.slice(2)).toEqual([
+      { phase: 'work', w: 65, r: 6, done: false, restSec: 90 },
+      { phase: 'work', w: 65, r: 6, done: false, restSec: 90 },
+    ])
+    expect(updated.target).toMatchObject({ mode: 'reps', sets: 3, reps: 6, weight: 65 })
+    expect(entry.sets).toHaveLength(3)
+  })
+
+  it('keeps retained rest settings and assigns the intended rest to new work rows', () => {
+    const retained = { phase: 'work', w: 50, r: 5, done: false, restSec: 75, note: 'keep' }
+    const updated = applyPhaseSettings({
+      target: { mode: 'reps', sets: 1, reps: 5, weight: 50 }, sets: [retained],
+    }, 'work', { sets: 2, reps: 5, weight: 50, restSec: 75 })
+
+    expect(updated.sets).toEqual([
+      { phase: 'work', w: 50, r: 5, done: false, restSec: 75, note: 'keep' },
+      { phase: 'work', w: 50, r: 5, done: false, restSec: 75 },
+    ])
+  })
+
+  it('never deletes completed rows when the requested count is lower', () => {
+    const first = { phase: 'work', w: 50, r: 5, done: true }
+    const second = { phase: 'work', w: 55, r: 5, done: true }
+    const updated = applyPhaseSettings({ sets: [first, second, { phase: 'work', w: 55, r: 5, done: false }] }, 'work', { sets: 1, reps: 3, weight: 60 })
+    expect(updated.sets).toEqual([first, second])
+  })
+
+  it('keeps completed rows in place when an earlier unfinished row is rebuilt', () => {
+    const completedAfter = { phase: 'work', w: 65, r: 5, done: true, t: 30 }
+    const updated = applyPhaseSettings({ sets: [
+      { phase: 'work', w: 50, r: 5, done: false },
+      completedAfter,
+    ] }, 'work', { sets: 2, reps: 8, weight: 70 })
+
+    expect(updated.sets).toEqual([
+      { phase: 'work', w: 70, r: 8, done: false },
+      completedAfter,
+    ])
+    expect(updated.sets[1]).toBe(completedAfter)
+  })
+
+  it('replaces stale measurement fields when rebuilding unfinished rows in another mode', () => {
+    const updated = applyPhaseSettings({ sets: [{
+      phase: 'work', mode: 'time', sec: 30, min: 2, speed: 8, w: 20, done: false, note: 'keep',
+    }] }, 'work', { mode: 'reps', sets: 1, reps: 6, weight: 45 })
+
+    expect(updated.sets).toEqual([{
+      phase: 'work', mode: 'reps', w: 45, r: 6, done: false, note: 'keep',
+    }])
+  })
+
+  it('resolves only load choices with an available positive basis', () => {
+    expect(resolvePhaseLoad({ kind: 'fixed', weight: 42.5 })).toBe(42.5)
+    expect(resolvePhaseLoad({ kind: 'e1rm', percent: 75 }, { e1rm: 103, increment: 2.5 })).toBe(77.5)
+    expect(resolvePhaseLoad({ kind: 'workset', percent: 50 }, { workWeight: 85, increment: 2.5 })).toBe(42.5)
+    expect(resolvePhaseLoad({ kind: 'e1rm', percent: 75 }, { e1rm: 0, increment: 2.5 })).toBeNull()
+  })
+
+  it('uses the highest current work-set load and falls back to the latest matching workout', () => {
+    const history = [
+      { entries: [{ id: 'bench', sets: [{ phase: 'work', w: 80, done: true }] }] },
+      { entries: [{ id: 'bench', sets: [{ warmup: true, w: 90, done: true }, { phase: 'work', w: 85, done: true }] }] },
+    ]
+
+    expect(phaseWorkWeight({ id: 'bench', sets: [
+      { phase: 'warmup', w: 100 },
+      { phase: 'work', w: 70 },
+      { w: 75 },
+    ] }, history)).toBe(75)
+    expect(phaseWorkWeight({ id: 'bench', sets: [] }, history)).toBe(85)
+    expect(phaseWorkWeight({ id: 'squat', sets: [] }, history)).toBeNull()
   })
 })

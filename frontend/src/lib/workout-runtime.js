@@ -35,11 +35,11 @@ function rowForTarget(target = {}, phase = 'work') {
     ...(mode === 'cardio' ? {} : { mode }),
     done: false,
   }
+  const rest = target.restSec != null ? { restSec: numberOr(target.restSec, 0) } : {}
   if (mode === 'cardio') {
-    return { ...base, min: numberOr(target.min, 20), speed: numberOr(target.speed, 8) }
+    return { ...base, min: numberOr(target.min, 20), speed: numberOr(target.speed, 8), ...rest }
   }
   const weight = numberOr(target.w ?? target.weight, 0)
-  const rest = target.restSec != null ? { restSec: numberOr(target.restSec, 0) } : {}
   if (mode === 'time') return { ...base, w: weight, sec: numberOr(target.sec, 45), ...rest }
   return { ...base, w: weight, r: numberOr(target.r ?? target.reps, 0), ...rest }
 }
@@ -112,8 +112,9 @@ export function warmupConfigForEntry(entry = {}) {
       return {
         ...metadata,
         phase: 'warmup', mode,
-        ...(mode === 'time' ? { sec: numberOr(set.sec, 30) } : { reps: numberOr(set.r, 8) }),
-        weight: numberOr(set.w, 0),
+        ...(mode === 'cardio'
+          ? { min: numberOr(set.min, 20), speed: numberOr(set.speed, 8) }
+          : mode === 'time' ? { sec: numberOr(set.sec, 30), weight: numberOr(set.w, 0) } : { reps: numberOr(set.r, 8), weight: numberOr(set.w, 0) }),
         ...(set.restSec != null ? { restSec: numberOr(set.restSec, 0) } : {}),
       }
     })
@@ -132,9 +133,51 @@ export function applyWarmupConfigToEntry(entry = {}, config = {}) {
   const warmups = []
   oldWarmups.forEach((old, index) => {
     const replacement = configured[index]
-    if (old.done === true) warmups.push({ ...old, phase: 'warmup' })
+    if (old.done === true) warmups.push(old)
     else if (replacement) warmups.push({ ...old, ...replacement, phase: 'warmup' })
   })
   configured.slice(oldWarmups.length).forEach(set => warmups.push(set))
   return { ...source, target, sets: [...warmups, ...workSets] }
+}
+
+/** Resize/edit warm-ups without flattening heterogeneous rows on an unchanged save. */
+export function applyWarmupPhaseSettings(entry = {}, config = {}) {
+  const source = objectOf(entry)
+  const rows = Array.isArray(source.sets) ? source.sets : []
+  const oldWarmups = rows.filter(set => phaseForSet(set) === 'warmup')
+  const workSets = rows.filter(set => phaseForSet(set) === 'work')
+  const completed = oldWarmups.filter(set => set.done === true).length
+  const requested = Math.max(completed, Math.max(0, Math.round(Number(config.sets)) || 0))
+  const pendingCount = requested - completed
+  const mode = normalizeMode(config.mode)
+  const template = {
+    phase: 'warmup', mode,
+    ...(mode === 'cardio'
+      ? { min: Math.max(1, Math.round(numberOr(config.min, 20))), speed: Math.max(0, numberOr(config.speed, 8)) }
+      : mode === 'time'
+        ? { sec: Math.max(1, Math.round(numberOr(config.sec, 45))), weight: numberOr(config.weight, 0) }
+        : { reps: Math.max(1, Math.round(numberOr(config.reps, 8))), weight: numberOr(config.weight, 0) }),
+    ...(config.restSec != null ? { restSec: Math.max(0, Math.round(numberOr(config.restSec, 0))) } : {}),
+  }
+  const rebuild = old => {
+    const next = { ...old }
+    for (const key of ['mode', 'r', 'reps', 'sec', 'seconds', 'durationSec', 'min', 'speed', 'w', 'weight', 'restSec']) delete next[key]
+    return { ...next, ...rowForTarget(template, 'warmup') }
+  }
+  const warmups = []
+  let pending = 0
+  oldWarmups.forEach(row => {
+    if (row.done === true) warmups.push(row)
+    else if (pending < pendingCount) {
+      warmups.push(config.valuesChanged ? rebuild(row) : row)
+      pending++
+    }
+  })
+  while (pending < pendingCount) {
+    warmups.push(rowForTarget(template, 'warmup'))
+    pending++
+  }
+  const sets = [...warmups, ...workSets]
+  const target = { ...objectOf(source.target), warmup: warmupConfigForEntry({ ...source, sets }).warmup }
+  return { ...source, target, sets }
 }

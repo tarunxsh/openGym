@@ -234,3 +234,106 @@ export function modeForEntry(entry, fallback = null) {
   if (targetMode) return targetMode
   return fallback == null ? modeForSet(source, target) : normalizeMode(fallback)
 }
+
+/** Resolve a fixed or percentage phase load. Missing percentage evidence fails closed. */
+export function resolvePhaseLoad(load = {}, context = {}) {
+  const source = objectOf(load)
+  if (source.kind === 'fixed' || !source.kind) {
+    const weight = Number(source.weight)
+    return Number.isFinite(weight) && weight >= 0 ? weight : null
+  }
+  const basis = source.kind === 'e1rm' ? Number(context.e1rm) : source.kind === 'workset' ? Number(context.workWeight) : 0
+  const percent = Number(source.percent)
+  if (!(basis > 0) || !(percent > 0) || !Number.isFinite(percent)) return null
+  const increment = Number(context.increment)
+  const raw = basis * Math.min(200, percent) / 100
+  return increment > 0 ? Math.round(raw / increment) * increment : Math.round(raw * 100) / 100
+}
+
+function highestWorkWeight(entries) {
+  const weights = entries
+    .flatMap(entry => Array.isArray(objectOf(entry).sets) ? entry.sets : [])
+    .filter(set => !isWarmupRow(set))
+    .map(set => Number(objectOf(set).w))
+    .filter(weight => Number.isFinite(weight) && weight > 0)
+  return weights.length ? Math.max(...weights) : null
+}
+
+/** Highest current Work load, falling back to the latest matching completed workout. */
+export function phaseWorkWeight(entry, workouts = []) {
+  const source = objectOf(entry)
+  const current = highestWorkWeight([source])
+  if (current != null) return current
+  if (source.id == null || source.id === '') return null
+  for (let i = workouts.length - 1; i >= 0; i--) {
+    const entries = Array.isArray(objectOf(workouts[i]).entries)
+      ? workouts[i].entries.filter(candidate => objectOf(candidate).id === source.id)
+      : []
+    const historical = highestWorkWeight(entries)
+    if (historical != null) return historical
+  }
+  return null
+}
+
+function configuredRow(previous, phase, config) {
+  const mode = modeForSet(config)
+  const common = {
+    ...objectOf(previous),
+    phase,
+    ...(phase === 'warmup' ? { warmup: true } : {}),
+    done: false,
+  }
+  if (phase === 'work') delete common.warmup
+  for (const key of ['mode', 'r', 'reps', 'sec', 'seconds', 'durationSec', 'min', 'speed', 'w']) delete common[key]
+  if (config.restSec != null) common.restSec = Math.max(0, Math.round(Number(config.restSec)) || 0)
+  if (mode === 'cardio') return { ...common, mode, min: Math.max(1, Math.round(Number(config.min)) || 20), speed: Math.max(0, Number(config.speed) || 0) }
+  if (mode === 'time') return { ...common, mode, sec: Math.max(1, Math.round(Number(config.sec)) || 45), w: Math.max(0, Number(config.weight) || 0) }
+  return {
+    ...common,
+    ...(explicitMode(config) ? { mode } : {}),
+    w: Math.max(0, Number(config.weight) || 0),
+    r: Math.max(1, Math.round(Number(config.reps)) || 1),
+  }
+}
+
+/** Rebuild unfinished rows in one phase while retaining completed row objects verbatim. */
+export function applyPhaseSettings(entry, phase, config = {}) {
+  const source = objectOf(entry)
+  const selected = phase === 'warmup' ? 'warmup' : 'work'
+  const rows = Array.isArray(source.sets) ? source.sets : []
+  const warmups = rows.filter(isWarmupRow)
+  const work = rows.filter(set => !isWarmupRow(set))
+  const phaseRows = selected === 'warmup' ? warmups : work
+  const completed = phaseRows.filter(set => set.done)
+  const unfinished = phaseRows.filter(set => !set.done)
+  const requested = Math.max(0, Math.round(Number(config.sets)) || 0)
+  const pendingCount = Math.max(0, requested - completed.length)
+  let pendingIndex = 0
+  const selectedRows = []
+  phaseRows.forEach(row => {
+    if (row.done) selectedRows.push(row)
+    else if (pendingIndex < pendingCount) selectedRows.push(configuredRow(unfinished[pendingIndex++], selected, config))
+  })
+  while (pendingIndex < pendingCount) {
+    selectedRows.push(configuredRow(undefined, selected, config))
+    pendingIndex++
+  }
+  const sets = selected === 'warmup' ? [...selectedRows, ...work] : [...warmups, ...selectedRows]
+
+  if (selected === 'warmup') return { ...source, sets }
+  const target = { ...objectOf(source.target) }
+  const mode = modeForSet(config, target)
+  target.sets = Math.max(requested, completed.length)
+  target.mode = mode
+  if (mode === 'cardio') {
+    target.min = Math.max(1, Math.round(Number(config.min)) || 20)
+    target.speed = Math.max(0, Number(config.speed) || 0)
+  } else if (mode === 'time') {
+    target.sec = Math.max(1, Math.round(Number(config.sec)) || 45)
+    target.weight = Math.max(0, Number(config.weight) || 0)
+  } else {
+    target.reps = Math.max(1, Math.round(Number(config.reps)) || 1)
+    target.weight = Math.max(0, Number(config.weight) || 0)
+  }
+  return { ...source, target, sets }
+}
