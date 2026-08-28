@@ -640,7 +640,7 @@ h4.sec{
 .amrap-role-control.amrap,.amrap-role-control.progression{color:var(--acc)}
 .amrap-role-control:focus-visible,.amrap-target button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
 .amrap-target{display:inline-flex;align-items:center;gap:5px;color:var(--acc);font-size:11px;font-variant-numeric:tabular-nums}
-.amrap-target>span{min-width:24px;padding:2px 4px;border:1px solid currentColor;border-radius:3px;text-align:center}
+.amrap-target>span{min-width:24px;padding:2px 4px;text-align:center}
 .amrap-target button{width:24px;height:24px;border:0;border-radius:0;box-shadow:none;display:inline-flex;align-items:center;justify-content:center;background:transparent;color:inherit}
 .amrap-target svg{width:10px;height:10px}
 /* why the next target is what it is (issue #17) */

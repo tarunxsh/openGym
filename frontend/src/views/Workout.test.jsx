@@ -1,10 +1,13 @@
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { parseHTML } from 'linkedom'
+import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Workout from './Workout.jsx'
 import { buildSets } from '../lib/history.js'
 import { cycleAmrapRole, normalizeAmrapState } from '../lib/workout-model.js'
+
+const cssSource = readFileSync(new URL('../index.css', import.meta.url), 'utf8')
 
 const mocks = vi.hoisted(() => {
   const state = {
@@ -191,6 +194,12 @@ describe('superset flow survives an exercise being removed mid-session', () => {
 })
 
 describe('per-set AMRAP selector', () => {
+  it('keeps the target number free of permanent control chrome', () => {
+    const declarations = cssSource.match(/\.amrap-target>span\{([^}]*)\}/)?.[1]
+    expect(declarations).toBeTruthy()
+    expect(declarations).not.toMatch(/(?:^|;)\s*(?:border(?:-[^:]+)?|background(?:-[^:]+)?|box-shadow)\s*:/)
+  })
+
   it('renders only for eligible Work rows and cycles with an accessible next-state label', async () => {
     await mount([exercise('amrap-lift', [false, false], {
       target: { mode: 'reps', reps: 5, weight: 60, prog: 'greyskull' },
