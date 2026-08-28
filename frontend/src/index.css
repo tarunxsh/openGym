@@ -960,7 +960,7 @@ h4.sec{
 
 @media (hover: hover) {
   .today-row:hover{background: color-mix(in srgb, var(--surface-2), var(--surface-3) 60%) }
-  :root[data-theme="light"] .today-row:hover{ background: color-mix(in srgb, var(--surface-2), var(--surface-3) 85%) }
+  :root[data-theme="light"] .today-row:hover{background: color-mix(in srgb, var(--surface-2), var(--surface-3) 85%) }
 }
 
 /* --------------------------------------------------- desktop (≥1000px) --- */
