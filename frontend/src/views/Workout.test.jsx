@@ -187,3 +187,28 @@ describe('superset flow survives an exercise being removed mid-session', () => {
     expect(mocks.startRest).toHaveBeenCalledWith(90)
   })
 })
+
+describe('per-set AMRAP selector', () => {
+  it('renders only for eligible Work rows and cycles with an accessible next-state label', async () => {
+    await mount([exercise('amrap-lift', [false, false], {
+      target: { mode: 'reps', reps: 5, weight: 60, prog: 'greyskull' },
+      plan: { policy: 'greyskull' },
+      sets: [
+        { phase: 'warmup', w: 20, r: 5, done: false },
+        { phase: 'work', w: 60, r: 5, done: false, amrapRole: 'none' },
+        { phase: 'work', mode: 'cardio', min: 5, speed: 8, done: false },
+      ],
+    })])
+
+    let controls = container.querySelectorAll('.amrap-role-control')
+    expect(controls).toHaveLength(1)
+    expect(controls[0].textContent).toContain('+ AMRAP')
+    expect(controls[0].getAttribute('aria-label')).toContain('Next: AMRAP')
+
+    await act(async () => { controls[0].dispatchEvent(new dom.Event('click', { bubbles: true })) })
+    await act(async () => { root.render(React.createElement(Workout)) })
+    controls = container.querySelectorAll('.amrap-role-control')
+    expect(controls[0].textContent).toBe('AMRAP')
+    expect(mocks.S.active.entries[0].sets[1]).toMatchObject({ amrapRole: 'amrap', amrapTarget: 5 })
+  })
+})

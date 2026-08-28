@@ -280,6 +280,39 @@ describe('Greyskull LP', () => {
     expect(p.kind).toBe('deload')
     expect(p.weight).toBe(50)            // 55 × 0.9 = 49.5 → nearest loadable 2.5 step
   })
+
+  it('uses the explicitly starred Work row as the progression driver, not array position', () => {
+    const entry = {
+      id: LIFT,
+      target: { sets: 3, reps: 5, weight: 60, prog: 'greyskull' },
+      sets: [
+        { phase: 'work', w: 60, r: 5, done: true, amrapRole: 'none' },
+        { phase: 'work', w: 60, r: 10, done: true, amrapRole: 'progression', amrapTarget: 5 },
+        { phase: 'work', w: 60, r: 2, done: true, amrapRole: 'amrap', amrapTarget: 5 },
+      ],
+    }
+    const session = readSession(entry, entry.target)
+    expect(session.amrap).toBe(10)
+    expect(session.ok).toBe(true)
+    const p = nextPrescription({ unit: 'kg', workouts: [{ d: '2026-01-01', entries: [entry] }] }, { ...entry.target, id: LIFT })
+    expect(p.kind).toBe('up')
+    expect(p.weight).toBe(65)
+  })
+
+  it('holds safely when explicit role metadata has no progression driver', () => {
+    const entry = {
+      id: LIFT,
+      target: { sets: 3, reps: 5, weight: 60, prog: 'greyskull' },
+      sets: [
+        { w: 60, r: 5, done: true, amrapRole: 'none' },
+        { w: 60, r: 8, done: true, amrapRole: 'amrap' },
+        { w: 60, r: 5, done: true, amrapRole: 'none' },
+      ],
+    }
+    const session = readSession(entry, entry.target)
+    expect(session.noAmrapDriver).toBe(true)
+    expect(nextPrescription({ unit: 'kg', workouts: [{ d: '2026-01-01', entries: [entry] }] }, { ...entry.target, id: LIFT }).kind).toBe('hold')
+  })
 })
 
 describe('double progression', () => {
