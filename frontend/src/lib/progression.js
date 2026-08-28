@@ -131,6 +131,7 @@ export function readSession(entry, fallback) {
 
   if (mode === 'time') {
     const goal = amrapAware && driver ? amrapTargetForSet(entry, driver.index) : target.sec || 0
+    const fixedGoal = target.sec || 0
     const held = progressionRows.map(row => (row.set.done ? (row.set.sec || 0) : 0))
     const driverHeld = driver?.set.done ? (driver.set.sec || 0) : 0
     const fixedHeld = progressionRows.filter(row => row.role !== 'progression')
@@ -141,10 +142,11 @@ export function readSession(entry, fallback) {
       best: Math.max(0, ...held),
       amrap: amrapAware ? driverHeld : (held.at(-1) || 0), noAmrapDriver,
       ok: goal > 0 && enough && held.length > 0 && !noAmrapDriver
-        && fixedHeld.every(value => value >= goal) && (!amrapAware || driverHeld >= goal),
+        && fixedHeld.every(value => value >= fixedGoal) && (!amrapAware || driverHeld >= goal),
     }
   }
   const goal = amrapAware && driver ? amrapTargetForSet(entry, driver.index) : target.reps || 0
+  const fixedGoal = target.reps || 0
   const reps = progressionRows.map(row => (row.set.done ? (row.set.r || 0) : 0))
   const driverReps = driver?.set.done ? (driver.set.r || 0) : 0
   const fixedReps = progressionRows.filter(row => row.role !== 'progression')
@@ -157,7 +159,7 @@ export function readSession(entry, fallback) {
     amrap: amrapAware ? driverReps : (reps.at(-1) || 0),
     noAmrapDriver,
     ok: goal > 0 && enough && reps.length > 0 && !noAmrapDriver
-      && fixedReps.every(value => value >= goal) && (!amrapAware || driverReps >= goal),
+      && fixedReps.every(value => value >= fixedGoal) && (!amrapAware || driverReps >= goal),
   }
 }
 

@@ -26,6 +26,13 @@ describe('per-set AMRAP roles', () => {
       .toEqual([false, true, true, false])
   })
 
+  it('lets unmistakable row fields override a conflicting parent-mode fallback', () => {
+    expect(modeForSet({ min: 20, speed: 9 }, { mode: 'reps' })).toBe('cardio')
+    expect(modeForSet({ sec: 45 }, { mode: 'reps' })).toBe('time')
+    expect(modeForSet({ r: 5 }, { mode: 'time' })).toBe('reps')
+    expect(modeForSet({ mode: 'time', min: 20, speed: 9 }, { mode: 'reps' })).toBe('time')
+  })
+
   it('uses final-work-set fallback only while all eligible rows lack role metadata', () => {
     const legacy = greyskull([{ r: 5 }, { r: 8 }])
     expect(amrapRoleForSet(legacy, 0, true)).toBe('none')

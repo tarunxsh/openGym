@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client'
 import { parseHTML } from 'linkedom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Workout from './Workout.jsx'
+import { buildSets } from '../lib/history.js'
+import { cycleAmrapRole, normalizeAmrapState } from '../lib/workout-model.js'
 
 const mocks = vi.hoisted(() => {
   const state = {
@@ -210,5 +212,32 @@ describe('per-set AMRAP selector', () => {
     controls = container.querySelectorAll('.amrap-role-control')
     expect(controls[0].textContent).toBe('AMRAP')
     expect(mocks.S.active.entries[0].sets[1]).toMatchObject({ amrapRole: 'amrap', amrapTarget: 5 })
+  })
+
+  it('keeps built and prepended cardio rows ineligible through render, cycle, normalize, and persistence', async () => {
+    // On this branch buildSets owns the prepend boundary: warmupSets runs insertWarmupRow
+    // before returning the production rows consumed by the workout view.
+    const cardioConfig = { id: 'cardio-built', mode: 'cardio', sets: 1, min: 20, speed: 9, warmupSets: 1 }
+    const built = buildSets({ exWeights: {}, workouts: [] }, cardioConfig)
+    expect(built).toEqual([
+      { min: 20, speed: 9, done: false, phase: 'warmup', warmup: true },
+      { min: 20, speed: 9, done: false },
+    ])
+
+    const entry = {
+      id: cardioConfig.id,
+      target: { ...cardioConfig, mode: 'reps', prog: 'greyskull' },
+      sets: built,
+    }
+    await mount([entry])
+    expect(container.querySelectorAll('.amrap-role-control')).toHaveLength(0)
+
+    const cycled = cycleAmrapRole(entry, 1)
+    const persisted = JSON.parse(JSON.stringify(normalizeAmrapState({ active: { entries: [cycled] }, workouts: [] })))
+    for (const stage of [cycled, persisted.active.entries[0]]) {
+      expect(stage.sets[1]).toMatchObject({ min: 20, speed: 9 })
+      expect(stage.sets[1]).not.toHaveProperty('amrapRole')
+      expect(stage.sets[1]).not.toHaveProperty('amrapTarget')
+    }
   })
 })

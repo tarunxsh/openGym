@@ -159,9 +159,9 @@ function inferredMode(source) {
   return null
 }
 
-/** Resolve one row's mode: explicit row, parent target, then legacy result fields. */
+/** Resolve one row's mode: explicit row, unmistakable row fields, then parent fallback. */
 export function modeForSet(set, target = {}) {
-  return explicitMode(set) || inferredMode(target) || inferredMode(set) || 'reps'
+  return explicitMode(set) || inferredMode(set) || inferredMode(target) || 'reps'
 }
 
 /** Resolve a single mode for an entry; mixed work-row modes intentionally return null. */

@@ -299,6 +299,38 @@ describe('Greyskull LP', () => {
     expect(p.weight).toBe(65)
   })
 
+  it('judges fixed reps rows by the prescription and only the driver by its row target', () => {
+    const entry = {
+      id: LIFT,
+      target: { sets: 2, reps: 5, weight: 60, prog: 'greyskull' },
+      sets: [
+        { phase: 'work', w: 60, r: 5, done: true, amrapRole: 'none' },
+        { phase: 'work', w: 60, r: 16, done: true, amrapRole: 'progression', amrapTarget: 8 },
+      ],
+    }
+    const session = readSession(entry, entry.target)
+    expect(session).toMatchObject({ goal: 8, ok: true, amrap: 16 })
+    const p = nextPrescription({ unit: 'kg', workouts: [{ d: '2026-01-01', entries: [entry] }] }, { ...entry.target, id: LIFT })
+    expect(p).toMatchObject({ kind: 'up', weight: 65 })
+
+    entry.sets[0].r = 4
+    expect(readSession(entry, entry.target).ok).toBe(false)
+  })
+
+  it('judges fixed timed rows by prescribed seconds and the driver by its row target', () => {
+    const entry = {
+      id: LIFT,
+      target: { mode: 'time', sets: 2, sec: 30, prog: 'greyskull' },
+      sets: [
+        { phase: 'work', mode: 'time', sec: 30, done: true, amrapRole: 'none' },
+        { phase: 'work', mode: 'time', sec: 45, done: true, amrapRole: 'progression', amrapTarget: 45 },
+      ],
+    }
+    expect(readSession(entry, entry.target)).toMatchObject({ goal: 45, ok: true, amrap: 45 })
+    entry.sets[0].sec = 29
+    expect(readSession(entry, entry.target).ok).toBe(false)
+  })
+
   it('holds safely when explicit role metadata has no progression driver', () => {
     const entry = {
       id: LIFT,
