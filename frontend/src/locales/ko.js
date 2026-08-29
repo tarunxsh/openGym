@@ -512,6 +512,8 @@ export default {
   'Hold logged': '버티기 기록됨',
   'Longest hold per workout': '운동별 최장 버티기',
   'Progression': '점진적 증가',
+  'AMRAP': 'AMRAP', 'No AMRAP role': 'AMRAP 역할 없음',
+  'Decrease AMRAP target': 'AMRAP 목표 줄이기', 'Increase AMRAP target': 'AMRAP 목표 늘리기',
   'Rule': '규칙',
   'Follow the routine ({0})': '루틴을 따름 ({0})',
   'Applies to every exercise in this routine that does not set its own rule.': '이 루틴에서 자체 규칙을 정하지 않은 모든 운동에 적용됩니다.',

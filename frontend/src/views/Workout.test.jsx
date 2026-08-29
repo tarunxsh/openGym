@@ -1,8 +1,13 @@
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { parseHTML } from 'linkedom'
+import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Workout from './Workout.jsx'
+import { buildSets } from '../lib/history.js'
+import { cycleAmrapRole, normalizeAmrapState } from '../lib/workout-model.js'
+
+const cssSource = readFileSync(new URL('../index.css', import.meta.url), 'utf8')
 
 const mocks = vi.hoisted(() => {
   const state = {
@@ -185,5 +190,63 @@ describe('superset flow survives an exercise being removed mid-session', () => {
     // Partner closes the round (each still has a second set), which is what starts the rest.
     await toggleSet(2)
     expect(mocks.startRest).toHaveBeenCalledWith(90)
+  })
+})
+
+describe('per-set AMRAP selector', () => {
+  it('keeps the target number free of permanent control chrome', () => {
+    const declarations = cssSource.match(/\.amrap-target>span\{([^}]*)\}/)?.[1]
+    expect(declarations).toBeTruthy()
+    expect(declarations).not.toMatch(/(?:^|;)\s*(?:border(?:-[^:]+)?|background(?:-[^:]+)?|box-shadow)\s*:/)
+  })
+
+  it('renders only for eligible Work rows and cycles with an accessible next-state label', async () => {
+    await mount([exercise('amrap-lift', [false, false], {
+      target: { mode: 'reps', reps: 5, weight: 60, prog: 'greyskull' },
+      plan: { policy: 'greyskull' },
+      sets: [
+        { phase: 'warmup', w: 20, r: 5, done: false },
+        { phase: 'work', w: 60, r: 5, done: false, amrapRole: 'none' },
+        { phase: 'work', mode: 'cardio', min: 5, speed: 8, done: false },
+      ],
+    })])
+
+    let controls = container.querySelectorAll('.amrap-role-control')
+    expect(controls).toHaveLength(1)
+    expect(controls[0].textContent).toContain('+ AMRAP')
+    expect(controls[0].getAttribute('aria-label')).toContain('Next: AMRAP')
+
+    await act(async () => { controls[0].dispatchEvent(new dom.Event('click', { bubbles: true })) })
+    await act(async () => { root.render(React.createElement(Workout)) })
+    controls = container.querySelectorAll('.amrap-role-control')
+    expect(controls[0].textContent).toBe('AMRAP')
+    expect(mocks.S.active.entries[0].sets[1]).toMatchObject({ amrapRole: 'amrap', amrapTarget: 5 })
+  })
+
+  it('keeps built and prepended cardio rows ineligible through render, cycle, normalize, and persistence', async () => {
+    // On this branch buildSets owns the prepend boundary: warmupSets runs insertWarmupRow
+    // before returning the production rows consumed by the workout view.
+    const cardioConfig = { id: 'cardio-built', mode: 'cardio', sets: 1, min: 20, speed: 9, warmupSets: 1 }
+    const built = buildSets({ exWeights: {}, workouts: [] }, cardioConfig)
+    expect(built).toEqual([
+      { min: 20, speed: 9, done: false, phase: 'warmup', warmup: true },
+      { min: 20, speed: 9, done: false },
+    ])
+
+    const entry = {
+      id: cardioConfig.id,
+      target: { ...cardioConfig, mode: 'reps', prog: 'greyskull' },
+      sets: built,
+    }
+    await mount([entry])
+    expect(container.querySelectorAll('.amrap-role-control')).toHaveLength(0)
+
+    const cycled = cycleAmrapRole(entry, 1)
+    const persisted = JSON.parse(JSON.stringify(normalizeAmrapState({ active: { entries: [cycled] }, workouts: [] })))
+    for (const stage of [cycled, persisted.active.entries[0]]) {
+      expect(stage.sets[1]).toMatchObject({ min: 20, speed: 9 })
+      expect(stage.sets[1]).not.toHaveProperty('amrapRole')
+      expect(stage.sets[1]).not.toHaveProperty('amrapTarget')
+    }
   })
 })

@@ -512,6 +512,8 @@ export default {
   'Hold logged': 'Isométrico registrado',
   'Longest hold per workout': 'Isométrico más largo por entrenamiento',
   'Progression': 'Progresión',
+  'AMRAP': 'AMRAP', 'No AMRAP role': 'Sin función AMRAP',
+  'Decrease AMRAP target': 'Reducir objetivo AMRAP', 'Increase AMRAP target': 'Aumentar objetivo AMRAP',
   'Rule': 'Regla',
   'Follow the routine ({0})': 'Seguir la rutina ({0})',
   'Applies to every exercise in this routine that does not set its own rule.': 'Se aplica a cada ejercicio de esta rutina que no defina su propia regla.',

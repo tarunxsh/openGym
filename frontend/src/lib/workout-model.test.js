@@ -1,10 +1,120 @@
 import { describe, it, expect } from 'vitest'
 import {
   phaseForSet, isWarmupRow, modeForSet, modeForEntry,
+  isAmrapRoleEligibleSet, amrapRoleForSet, normalizeAmrapRolesForSets,
+  cycleAmrapRole, demoteProgressionRolesForPolicy, seedAmrapRoles, appendSetWithAmrapRoles,
+  normalizeAmrapState,
   setType, isDropSet, isRestPauseSet, dropsOf, clustersOf, extraVolumeOf,
   addDrop, addCluster, removeDropAt, removeClusterAt, setDropAt, setClusterAt,
   nextDropWeight, nextBurstReps, splitBurstReps,
 } from './workout-model.js'
+
+describe('per-set AMRAP roles', () => {
+  const greyskull = (sets, target = {}) => ({
+    target: { mode: 'reps', reps: 5, prog: 'greyskull', ...target },
+    sets,
+  })
+
+  it('only allows repetition and timed Work rows', () => {
+    const entry = greyskull([
+      { phase: 'warmup', w: 20, r: 5 },
+      { phase: 'work', w: 60, r: 5 },
+      { phase: 'work', mode: 'time', sec: 30 },
+      { phase: 'work', mode: 'cardio', min: 5, speed: 8 },
+    ])
+    expect(entry.sets.map((_set, index) => isAmrapRoleEligibleSet(entry, index)))
+      .toEqual([false, true, true, false])
+  })
+
+  it('lets unmistakable row fields override a conflicting parent-mode fallback', () => {
+    expect(modeForSet({ min: 20, speed: 9 }, { mode: 'reps' })).toBe('cardio')
+    expect(modeForSet({ sec: 45 }, { mode: 'reps' })).toBe('time')
+    expect(modeForSet({ r: 5 }, { mode: 'time' })).toBe('reps')
+    expect(modeForSet({ mode: 'time', min: 20, speed: 9 }, { mode: 'reps' })).toBe('time')
+  })
+
+  it('uses final-work-set fallback only while all eligible rows lack role metadata', () => {
+    const legacy = greyskull([{ r: 5 }, { r: 8 }])
+    expect(amrapRoleForSet(legacy, 0, true)).toBe('none')
+    expect(amrapRoleForSet(legacy, 1, true)).toBe('progression')
+
+    const explicit = greyskull([{ r: 5, amrapRole: 'amrap' }, { r: 8 }])
+    expect(amrapRoleForSet(explicit, 0, true)).toBe('amrap')
+    expect(amrapRoleForSet(explicit, 1, true)).toBe('none')
+  })
+
+  it('cycles none → ordinary AMRAP → progression driver → none and keeps one driver', () => {
+    let entry = greyskull([
+      { phase: 'work', r: 5, amrapRole: 'none' },
+      { phase: 'work', r: 5, amrapRole: 'progression' },
+      { phase: 'work', r: 5, amrapRole: 'amrap' },
+    ])
+    entry = cycleAmrapRole(entry, 0)
+    expect(entry.sets.map(set => set.amrapRole)).toEqual(['amrap', 'progression', 'amrap'])
+    expect(entry.sets[0].amrapTarget).toBe(5)
+    entry = cycleAmrapRole(entry, 0)
+    expect(entry.sets.map(set => set.amrapRole)).toEqual(['progression', 'amrap', 'amrap'])
+    entry = cycleAmrapRole(entry, 0)
+    expect(entry.sets.map(set => set.amrapRole)).toEqual(['none', 'amrap', 'amrap'])
+  })
+
+  it('normalizes malformed roles, strips ineligible metadata, and survives JSON persistence', () => {
+    const normalized = normalizeAmrapRolesForSets([
+      { phase: 'warmup', r: 5, amrapRole: 'progression' },
+      { phase: 'work', r: 5, amrapRole: 'progression', amrapTarget: 5 },
+      { phase: 'work', r: 7, amrapRole: 'progression', amrapTarget: 6 },
+      { phase: 'work', mode: 'cardio', min: 5, amrapRole: 'amrap' },
+    ], { mode: 'reps' })
+    expect(normalized.map(set => set.amrapRole)).toEqual([undefined, 'progression', 'amrap', undefined])
+    expect(JSON.parse(JSON.stringify(normalized))[2]).toMatchObject({ amrapRole: 'amrap', amrapTarget: 6 })
+  })
+
+  it('demotes a progression driver when the effective policy stops consuming AMRAP', () => {
+    const entry = greyskull([{ r: 5, amrapRole: 'progression' }], { prog: 'linear' })
+    expect(demoteProgressionRolesForPolicy(entry).sets[0].amrapRole).toBe('amrap')
+    expect(cycleAmrapRole(entry, 0).sets[0].amrapRole).toBe('none')
+  })
+
+  it('seeds one final Greyskull driver and leaves appended rows neutral', () => {
+    const target = { mode: 'reps', reps: 5, prog: 'greyskull' }
+    const seeded = seedAmrapRoles([
+      { phase: 'warmup', r: 5 },
+      { phase: 'work', r: 5 },
+      { phase: 'work', r: 5 },
+    ], target, 'greyskull')
+    expect(seeded.map(set => set.amrapRole)).toEqual([undefined, 'none', 'progression'])
+    expect(seeded[2].amrapTarget).toBe(5)
+
+    const appended = appendSetWithAmrapRoles({ target, sets: seeded }, { phase: 'work', r: 5 })
+    expect(appended.sets.map(set => set.amrapRole)).toEqual([undefined, 'none', 'progression', 'none'])
+    expect(appended.sets[3].amrapTarget).toBeUndefined()
+  })
+
+  it('does not seed a progression role for policies that do not consume AMRAP', () => {
+    expect(seedAmrapRoles([{ phase: 'work', r: 5 }], { mode: 'reps', reps: 5 }, 'linear'))
+      .toEqual([{ phase: 'work', r: 5, amrapRole: 'none' }])
+  })
+
+  it('normalizes active and historical entries at persistence boundaries without rewriting legacy rows', () => {
+    const malformed = {
+      target: { mode: 'reps', reps: 5, prog: 'linear' },
+      sets: [
+        { phase: 'warmup', r: 5, amrapRole: 'amrap' },
+        { phase: 'work', r: 5, amrapRole: 'progression', amrapTarget: 5 },
+      ],
+    }
+    const legacy = { target: { mode: 'reps', reps: 5, prog: 'greyskull' }, sets: [{ r: 5 }, { r: 8 }] }
+    const state = normalizeAmrapState({
+      active: { entries: [malformed] },
+      workouts: [{ entries: [legacy] }],
+    })
+    expect(state.active.entries[0].sets).toEqual([
+      { phase: 'warmup', r: 5 },
+      { phase: 'work', r: 5, amrapRole: 'amrap', amrapTarget: 5 },
+    ])
+    expect(state.workouts[0].entries[0].sets).toEqual([{ r: 5 }, { r: 8 }])
+  })
+})
 
 describe('phaseForSet / isWarmupRow', () => {
   it('reads both the explicit phase and the legacy boolean', () => {
