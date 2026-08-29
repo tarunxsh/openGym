@@ -22,7 +22,8 @@ import { estimate1RM, best1RM, is1RMRecord, REP_CAP } from './lib/onerm.js'
 import { nextPrescription, applyPrescription, policyFor, defaultIncrement, POLICIES_FOR, POLICY_NAME, POLICY_DESC, MAX_BW_SETS } from './lib/progression.js'
 import { MOBILE, shareExport } from './lib/mobile.js'
 import { buildCompletedWorkout } from './lib/finish-workout.js'
-import { isWarmupRow } from './lib/workout-model.js'
+import { isWarmupRow, modeForSet, phaseWorkWeight, resolvePhaseLoad } from './lib/workout-model.js'
+import { prependWarmupSets } from './lib/workout-runtime.js'
 
 const S = () => useStore.getState().S
 const update = (...a) => useStore.getState().update(...a)
@@ -554,6 +555,65 @@ function EquipmentProfileSheet({ profile, close }) {
 }
 export const equipmentProfileSheet = profile => ui().openSheet(close => <EquipmentProfileSheet profile={profile} close={close} />)
 
+/* ============================ active phase settings ============================ */
+function PhaseSettings({ entry, phase, onSave, close }) {
+  const st = useStore(s => s.S)
+  const warmup = phase === 'warmup'
+  const rows = (entry.sets || []).filter(row => isWarmupRow(row) === warmup)
+  const seed = rows.find(row => !row.done) || rows[rows.length - 1] || entry.target || {}
+  const mode = warmup ? modeForSet(seed, entry.target) : modeOf({ ...(entry.target || {}), id: entry.id })
+  const e1rm = mode === 'reps' ? best1RM(st, entry.id)?.est : null
+  const workWeight = phaseWorkWeight(entry, st.workouts)
+  const increment = defaultIncrement(entry.id, st.unit)
+  const initial = {
+    sets: rows.length,
+    reps: seed.r ?? entry.target?.reps ?? 10,
+    sec: seed.sec ?? entry.target?.sec ?? 45,
+    min: seed.min ?? entry.target?.min ?? 20,
+    speed: seed.speed ?? entry.target?.speed ?? 8,
+    weight: seed.w ?? entry.target?.weight ?? 0,
+    restSec: seed.restSec ?? entry.target?.restSec,
+    loadMode: 'fixed', percent: 50,
+  }
+  const [c, setC] = useState(initial)
+  const loadOptions = [
+    { value: 'fixed', label: t('Fixed weight') },
+    ...(e1rm > 0 ? [{ value: 'e1rm', label: t('% of e1RM') }] : []),
+    ...(warmup && workWeight > 0 ? [{ value: 'workset', label: t('% of work-set') }] : []),
+  ]
+  const save = () => {
+    const weight = mode === 'cardio' ? 0 : resolvePhaseLoad(
+      c.loadMode === 'fixed' ? { kind: 'fixed', weight: c.weight } : { kind: c.loadMode, percent: c.percent },
+      { e1rm, workWeight, increment },
+    )
+    if (mode !== 'cardio' && weight == null) return
+    const valueKeys = mode === 'cardio' ? ['min', 'speed'] : mode === 'time' ? ['sec', 'weight'] : ['reps', 'weight']
+    close()
+    onSave({ ...c, mode, weight, valuesChanged: valueKeys.some(key => c[key] !== initial[key]) || c.loadMode !== 'fixed' })
+  }
+  return <>
+    <h3>{t(warmup ? 'Warm-up settings' : 'Work settings')}</h3>
+    <div className="row cfgrow" style={{ margin: '8px 0 14px' }}>
+      <Stepper label={t('Sets')} value={c.sets} step={1} decimal={false} onChange={sets => setC(x => ({ ...x, sets }))} />
+      {mode === 'cardio'
+        ? <Stepper label={t('Duration (min)')} value={c.min} step={1} decimal={false} onChange={min => setC(x => ({ ...x, min }))} />
+        : <Stepper label={mode === 'time' ? t('Seconds') : t('Reps')} value={mode === 'time' ? c.sec : c.reps} step={mode === 'time' ? 5 : 1} decimal={false}
+          onChange={value => setC(x => mode === 'time' ? { ...x, sec: value } : { ...x, reps: value })} />}
+    </div>
+    {mode === 'cardio'
+      ? <Stepper label={t('Speed (km/h)')} value={c.speed} step={0.5} onChange={speed => setC(x => ({ ...x, speed }))} />
+      : <>
+        {loadOptions.length > 1 && <SelectRow title={t('Load')} sheetTitle={t('Load')} value={c.loadMode} onChange={loadMode => setC(x => ({ ...x, loadMode }))} options={loadOptions} />}
+        {c.loadMode === 'fixed'
+          ? <Stepper label={t('Weight ({0})', st.unit)} value={c.weight} step={increment} onChange={weight => setC(x => ({ ...x, weight }))} />
+          : <Stepper label={t('Percent')} value={c.percent} step={5} decimal={false} onChange={percent => setC(x => ({ ...x, percent }))} />}
+      </>}
+    <div style={{ height: 14 }} />
+    <Button variant="primary" onClick={save}>{t('Save')}</Button>
+  </>
+}
+export const phaseSettingsSheet = (entry, phase, onSave) => ui().openSheet(close => <PhaseSettings entry={entry} phase={phase} onSave={onSave} close={close} />)
+
 /* ============================ exercise config ============================ */
 // Progression settings for one exercise (issue #17). Shown inside the config sheet because
 // "how does this lift go up" belongs next to sets and reps, not in a separate screen. Left
@@ -1042,7 +1102,8 @@ export function beginWorkout(routineId, bw) {
   const entries = (r ? r.ex : []).map(cfg => {
     const plan = nextPrescription(st, cfg, r)
     const step = defaultIncrement(cfg.id, st.unit)
-    const sets = applyIntensifierPlan(applyPrescription(buildSets(st, cfg, { step }), plan, step), cfg)
+    const workSets = applyIntensifierPlan(applyPrescription(buildSets(st, cfg, { step }), plan, step), cfg)
+    const sets = prependWarmupSets(cfg, workSets)
     return { id: cfg.id, sg: cfg.sg, target: { ...cfg }, plan, sets }
   })
   update(s => {
