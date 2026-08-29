@@ -47,6 +47,7 @@ export function parseCSV(text) {
       row = []
     } else field += c
   }
+  if (quoted) throw new Error('malformed-csv')
   row.push(field)
   if (row.some(x => x !== '')) rows.push(row)
   return rows
@@ -85,7 +86,10 @@ function mapHeader(header) {
   header.forEach((h, i) => {
     const n = norm(h)
     for (const [field, names] of COLUMNS) {
-      if (map[field] === undefined && names.includes(n)) { map[field] = i; return }
+      if (!names.includes(n)) continue
+      if (map[field] !== undefined && field !== 'note') map.ambiguous = true
+      else if (map[field] === undefined) map[field] = i
+      return
     }
   })
   return map
@@ -263,7 +267,7 @@ const NAME_BP = [
   [/\b(calf|calves)\b/, 'lower legs'],
   [/\b(squat|lunge|leg|glute|hamstring|quad|hip thrust|deadlift)\b/, 'upper legs'],
   [/\b(ab|abs|core|plank|crunch|sit up|oblique|russian twist)\b/, 'waist'],
-  [/\b(run|running|jog|bike|cycling|rope|ropes|jump|jacks|burpee|sprint|treadmill|stair)\b/, 'cardio'],
+  [/\b(walk|walking|run|running|jog|bike|cycling|rope|ropes|jump|jacks|burpee|sprint|treadmill|stair)\b/, 'cardio'],
   [/\bneck\b/, 'neck'],
 ]
 const bpFromName = name => (NAME_BP.find(([re]) => re.test(name)) || [])[1] || null
@@ -293,6 +297,22 @@ const effortNum = (raw, zeroMeansRated) => {
   return Math.min(10, Math.round(n * 100) / 100)
 }
 const LB_TO_KG = 0.45359237
+const WEIGHT_UNITS = {
+  kg: 'kg', kgs: 'kg', kilogram: 'kg', kilograms: 'kg',
+  lb: 'lb', lbs: 'lb', pound: 'lb', pounds: 'lb',
+}
+export const normalizeWeightUnit = value => WEIGHT_UNITS[String(value ?? '').trim().toLowerCase()] || ''
+const convertWeight = (value, from, to) => {
+  if (from === to) return value
+  const converted = from === 'lb' ? value * LB_TO_KG : value / LB_TO_KG
+  return Math.round(converted * 10) / 10
+}
+const rawNum = value => {
+  const s = String(value ?? '').trim()
+  if (!s) return null
+  const n = Number(s.replace(',', '.'))
+  return Number.isFinite(n) ? n : NaN
+}
 const p2 = n => String(n).padStart(2, '0')
 const MON = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 }
 
@@ -323,16 +343,18 @@ function toMinutes(v) {
   const s = String(v ?? '').trim()
   if (!s) return 0
   if (s.includes(':')) {
-    const p = s.split(':').map(x => parseInt(x, 10) || 0)
+    if (!/^\d+(?::\d{1,2}){1,2}$/.test(s)) return NaN
+    const p = s.split(':').map(Number)
+    if (p.slice(1).some(x => x >= 60)) return NaN
     const sec = p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : p[0] * 60 + p[1]
     return Math.round(sec / 60 * 10) / 10
   }
-  const m = s.match(/(\d+)\s*h/i), mm = s.match(/(\d+)\s*m/i)      // Strong's "2h 38m"
-  if (m || mm) return (m ? +m[1] * 60 : 0) + (mm ? +mm[1] : 0)
-  return Math.round(num(s) * 10) / 10
+  const written = s.match(/^(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?$/i) // Strong's "2h 38m"
+  if (written && (written[1] || written[2])) return +(written[1] || 0) * 60 + +(written[2] || 0)
+  const n = rawNum(s)
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * 10) / 10 : NaN
 }
 const KM = { m: 0.001, km: 1, cm: 0.00001, in: 0.0000254, ft: 0.0003048, yd: 0.0009144, mi: 1.609344 }
-const toKm = (v, unit) => num(v) * (KM[String(unit || 'km').toLowerCase().trim()] ?? 1)
 
 /* --------------------------------------------------------------- parse ---- */
 
@@ -343,9 +365,13 @@ const toKm = (v, unit) => num(v) * (KM[String(unit || 'km').toLowerCase().trim()
  * helps nobody. Bad rows are counted and reported instead.
  */
 export function parseWorkoutCSV(text, { unit = 'kg' } = {}) {
-  const rows = parseCSV(text)
+  unit = normalizeWeightUnit(unit)
+  if (!unit) return { error: 'invalid-unit' }
+  let rows
+  try { rows = parseCSV(text) } catch (e) { return { error: 'malformed' } }
   if (rows.length < 2) return { error: 'empty' }
   const map = mapHeader(rows[0])
+  if (map.ambiguous) return { error: 'ambiguous-header' }
   const source = detectSource(rows[0])
   const dateCol = map.date !== undefined ? 'date' : map.startTime !== undefined ? 'startTime' : null
   if (!dateCol || map.exercise === undefined) return { error: 'unrecognised' }
@@ -355,34 +381,83 @@ export function parseWorkoutCSV(text, { unit = 'kg' } = {}) {
   const created = new Map()
   const unmatched = new Set()
   let sets = 0, skipped = 0, matched = 0, warmups = 0, rpeSets = 0, rirSets = 0
+  let unsafeRows = 0, converted = false, assumedUnit = false
+  const unsafeReasons = []
   let sawLb = false, sawKg = false
 
   const cell = (r, f) => (map[f] === undefined ? '' : String(r[map[f]] ?? '').trim())
+  const unsafe = reason => {
+    unsafeRows++; skipped++
+    if (!unsafeReasons.includes(reason) && unsafeReasons.length < 8) unsafeReasons.push(reason)
+  }
 
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i]
     const name = cell(r, 'exercise')
     const when = parseWhen(cell(r, dateCol))
-    if (!name || !when) { skipped++; continue }
+    if (!name) { skipped++; continue }
+    if (!when) { unsafe('Date must be recognised'); continue }
 
-    // explicit kg/lb columns beat a generic column plus a unit column
-    let w = 0, rowUnit = ''
-    if (map.weightKg !== undefined && cell(r, 'weightKg')) { w = num(cell(r, 'weightKg')); rowUnit = 'kg' }
-    else if (map.weightLb !== undefined && cell(r, 'weightLb')) { w = num(cell(r, 'weightLb')); rowUnit = 'lb' }
-    else {
-      w = num(cell(r, 'weight'))
-      const u = cell(r, 'weightUnit').toLowerCase()
-      rowUnit = u.startsWith('lb') ? 'lb' : u.startsWith('kg') ? 'kg' : ''
+    // Unit provenance is row-scoped. A positive generic weight without an exact unit is
+    // unsafe; Strong is the sole compatibility exception because its recognised export has
+    // always omitted the source unit and historically meant the profile unit.
+    const kgRaw = cell(r, 'weightKg'), lbRaw = cell(r, 'weightLb'), genericRaw = cell(r, 'weight')
+    if (kgRaw && lbRaw) { unsafe('Both kg and lb weight columns are populated'); continue }
+    let rawWeight = null, rowUnit = ''
+    if (kgRaw) { rawWeight = rawNum(kgRaw); rowUnit = 'kg' }
+    else if (lbRaw) { rawWeight = rawNum(lbRaw); rowUnit = 'lb' }
+    else if (genericRaw !== '') {
+      rawWeight = rawNum(genericRaw)
+      rowUnit = normalizeWeightUnit(cell(r, 'weightUnit'))
     }
+    if (rawWeight !== null && (!Number.isFinite(rawWeight) || rawWeight < 0)) {
+      unsafe('Weight must be a finite non-negative number'); continue
+    }
+    if (rawWeight > 0 && !rowUnit) {
+      if (source === 'Strong') { rowUnit = unit; assumedUnit = true }
+      else { unsafe('Positive weight has an unknown or blank unit'); continue }
+    }
+    const suppliedWeight = rawWeight !== null
+    let w = rawWeight ?? 0
+    if (rowUnit && rowUnit !== unit) { w = convertWeight(w, rowUnit, unit); converted = true }
     if (rowUnit === 'lb') sawLb = true
     if (rowUnit === 'kg') sawKg = true
 
-    const reps = Math.round(num(cell(r, 'reps')))
-    const secs = num(cell(r, 'seconds'))
-    const mins = secs > 0 ? Math.round(secs / 60 * 10) / 10 : toMinutes(cell(r, 'time'))
-    const km = map.distanceKm !== undefined && cell(r, 'distanceKm')
-      ? num(cell(r, 'distanceKm'))
-      : toKm(cell(r, 'distance'), cell(r, 'distanceUnit'))
+    const repsRaw = rawNum(cell(r, 'reps'))
+    if (repsRaw !== null && (!Number.isFinite(repsRaw) || repsRaw < 0)) {
+      unsafe('Reps must be a finite non-negative number'); continue
+    }
+    const reps = Math.round(repsRaw ?? 0)
+    const secondsRaw = rawNum(cell(r, 'seconds'))
+    if (secondsRaw !== null && (!Number.isFinite(secondsRaw) || secondsRaw < 0)) {
+      unsafe('Duration seconds must be a finite non-negative number'); continue
+    }
+    const secs = secondsRaw ?? 0
+    const timeCell = cell(r, 'time')
+    const timeMins = toMinutes(timeCell)
+    if (timeCell && (!Number.isFinite(timeMins) || timeMins < 0)) {
+      unsafe('Duration must be a finite non-negative number'); continue
+    }
+    if (secs > 0 && timeCell && Math.abs(secs - timeMins * 60) > 1) {
+      unsafe('Duration fields contradict each other'); continue
+    }
+    const mins = secs > 0 ? Math.round(secs / 60 * 10) / 10 : timeMins
+    if (!Number.isFinite(mins) || mins < 0) { unsafe('Duration must be a finite non-negative number'); continue }
+    const explicitDistanceRaw = rawNum(cell(r, 'distanceKm'))
+    const genericDistanceRaw = rawNum(cell(r, 'distance'))
+    if (explicitDistanceRaw !== null && genericDistanceRaw !== null) {
+      unsafe('Both explicit-km and generic distance columns are populated'); continue
+    }
+    const distanceRaw = explicitDistanceRaw ?? genericDistanceRaw
+    if (distanceRaw !== null && (!Number.isFinite(distanceRaw) || distanceRaw < 0)) {
+      unsafe('Distance must be a finite non-negative number'); continue
+    }
+    const distanceUnit = String(cell(r, 'distanceUnit')).trim().toLowerCase()
+    if (genericDistanceRaw > 0 && !Object.hasOwn(KM, distanceUnit)) {
+      unsafe('Positive distance has an unknown or blank unit'); continue
+    }
+    const km = distanceRaw === null ? 0
+      : explicitDistanceRaw !== null ? distanceRaw : distanceRaw * (KM[distanceUnit] || 1)
     if (!w && !reps && !mins && !km) { skipped++; continue }
     const warmup = /warm/i.test(cell(r, 'setType'))
     if (warmup) warmups++
@@ -390,14 +465,28 @@ export function parseWorkoutCSV(text, { unit = 'kg' } = {}) {
     const key = keyOf(name)
     let id = resolved.get(key)
     if (id === undefined) { id = matchExercise(name); resolved.set(key, id) }
+    const categoryBp = CATEGORY_BP[cell(r, 'category').toLowerCase()] || null
+    // Explicit exporter metadata wins; the cardio vocabulary in foreign names comes next.
+    // Some catalogue aliases (notably Walking) resolve to a non-cardio body part even though
+    // the imported row is unequivocally cardio.
+    const nameBp = bpFromName(name.toLowerCase())
+    const inferredBp = categoryBp || nameBp || (id ? EXIDX[id]?.bp : null)
+    const isCardio = !reps && (km > 0 || inferredBp === 'cardio')
+    const isTimed = !reps && mins > 0 && !isCardio
+    // Reject before creating a custom exercise: diagnostics must not leave importable state
+    // behind for a row whose measurement shape could not be classified safely.
+    if (isTimed && !id && !categoryBp && !nameBp) {
+      unsafe('Duration-only row cannot be classified as cardio or timed strength')
+      continue
+    }
     if (id) matched++
     else {
       let c = created.get(key)
       if (!c) {
         c = {
           id: 'im' + uid(), n: name.toLowerCase(), custom: true, eq: 'custom', tg: '', desc: '',
-          bp: CATEGORY_BP[cell(r, 'category').toLowerCase()] || (km || (mins && !reps) ? 'cardio' : null)
-            || bpFromName(name.toLowerCase()) || 'upper legs',
+          bp: categoryBp || (km ? 'cardio' : null)
+            || nameBp || 'upper legs',
         }
         created.set(key, c)
         unmatched.add(name)
@@ -405,12 +494,13 @@ export function parseWorkoutCSV(text, { unit = 'kg' } = {}) {
       id = c.id
     }
 
-    const isCardio = (km > 0 || mins > 0) && !reps
-    // `u` carries the row's own unit into the conversion pass below and is dropped there —
-    // it never reaches the stored set.
+    const phase = warmup ? { phase: 'warmup' } : {}
     const set = isCardio
-      ? { min: mins || 0, speed: mins > 0 ? Math.round(km / (mins / 60) * 10) / 10 : 0, done: true, ...(warmup ? { phase: 'warmup' } : {}) }
-      : { w, r: reps || 0, done: true, u: rowUnit, ...(warmup ? { phase: 'warmup' } : {}) }
+      ? { min: mins || 0, speed: mins > 0 ? Math.round(km / (mins / 60) * 10) / 10 : 0, done: true,
+        ...(suppliedWeight && w > 0 ? { w } : {}), ...phase }
+      : isTimed
+        ? { mode: 'time', sec: Math.round(secs > 0 ? secs : mins * 60), w, done: true, ...phase }
+        : { w, r: reps || 0, done: true, ...phase }
     // Effort rides along only where the app can show it again: a weighted rep set. A treadmill
     // row with an RPE would have nowhere to put it. A set is kept on one scale, so a file
     // carrying both columns is read as RIR — the same precedence setLabel reads them back with.
@@ -441,22 +531,11 @@ export function parseWorkoutCSV(text, { unit = 'kg' } = {}) {
   // "185 lb" into 185 kg.
   const fileUnit = sawLb && !sawKg ? 'lb' : sawKg && !sawLb ? 'kg' : ''
   const mixedUnits = sawLb && sawKg
-  const toKg = x => Math.round(x * LB_TO_KG * 10) / 10
-  const toLb = x => Math.round(x / LB_TO_KG * 10) / 10
-  // A row without its own unit follows the file's, and a file that says nothing is taken
-  // to already be in the profile's unit.
-  const convRow = s => {
-    const u = s.u || fileUnit
-    if (!u || u === unit) return s.w
-    return u === 'lb' ? toKg(s.w) : toLb(s.w)
-  }
-  const converted = (!!fileUnit && fileUnit !== unit) || mixedUnits
-
   const dates = [...byDate.keys()].sort()
   const workouts = dates.map(d => {
     const day = byDate.get(d)
     const entries = [...day.ex.entries()].map(([id, ss]) => {
-      const conv2 = ss.map(({ u, ...s }) => (s.w !== undefined ? { ...s, w: convRow({ ...s, u }) } : s))
+      const conv2 = ss
       const mx = Math.max(0, ...conv2.filter(s => !isWarmupRow(s)).map(s => s.w || 0))
       return { id, sets: conv2, topW: mx || null }
     })
@@ -479,6 +558,7 @@ export function parseWorkoutCSV(text, { unit = 'kg' } = {}) {
     matchedSets: matched,
     created: created.size, unmatchedNames: [...unmatched].sort(),
     sets, skipped, warmups, fileUnit, mixedUnits, converted, rpeSets, rirSets,
+    destinationUnit: unit, unsafeRows, unsafeReasons, assumedUnit,
     from: dates[0] || null, to: dates[dates.length - 1] || null,
   }
 }
@@ -494,9 +574,26 @@ export function parseWorkoutCSV(text, { unit = 'kg' } = {}) {
  * phone is set to and labels each record, so the unit is read per record.
  */
 export function parseBodyweight(text, { unit = 'kg' } = {}) {
+  unit = normalizeWeightUnit(unit)
+  if (!unit) return { error: 'invalid-unit' }
   const s = String(text)
   const out = new Map()          // iso date -> { w, t }  (one weigh-in per day, the last)
-  let fileUnit = ''
+  let unsafeRows = 0, converted = false
+  const unsafeReasons = []
+  let sawLb = false, sawKg = false
+  const unsafe = reason => {
+    unsafeRows++
+    if (!unsafeReasons.includes(reason) && unsafeReasons.length < 8) unsafeReasons.push(reason)
+  }
+  const add = (when, raw, rowUnit, timestamp) => {
+    if (!when || !Number.isFinite(raw) || raw <= 0) { unsafe('Weight must be a finite positive number'); return }
+    if (!rowUnit) { unsafe('Positive weight has an unknown or blank unit'); return }
+    if (rowUnit === 'lb') sawLb = true
+    if (rowUnit === 'kg') sawKg = true
+    let w = raw
+    if (rowUnit !== unit) { w = convertWeight(w, rowUnit, unit); converted = true }
+    out.set(when.d, { w, t: timestamp })
+  }
 
   if (s.includes('HKQuantityTypeIdentifierBodyMass')) {
     const re = /<Record[^>]*type="HKQuantityTypeIdentifierBodyMass"[^>]*>/g
@@ -506,40 +603,43 @@ export function parseBodyweight(text, { unit = 'kg' } = {}) {
       const val = /value="([\d.]+)"/.exec(tag)
       const dt = /startDate="([^"]+)"/.exec(tag) || /creationDate="([^"]+)"/.exec(tag)
       const u = /unit="([^"]+)"/.exec(tag)
-      if (!val || !dt) continue
+      if (!val || !dt) { unsafe('Body-mass record is missing a value or date'); continue }
       const when = parseWhen(dt[1])
-      if (!when) continue
-      if (u) fileUnit = /lb/i.test(u[1]) ? 'lb' : 'kg'
-      out.set(when.d, { w: parseFloat(val[1]), t: new Date(dt[1]).getTime() || null })
+      const rowUnit = normalizeWeightUnit(u?.[1])
+      add(when, rawNum(val[1]), rowUnit, new Date(dt[1]).getTime() || null)
     }
   } else {
-    const rows = parseCSV(s)
+    let rows
+    try { rows = parseCSV(s) } catch (e) { return { error: 'malformed' } }
     if (rows.length < 2) return { error: 'empty' }
     const map = mapHeader(rows[0])
-    // a weight-only CSV: whichever weight column it has
-    const wCol = map.weightKg ?? map.weightLb ?? map.weight
+    if (map.ambiguous) return { error: 'ambiguous-header' }
     const dCol = map.date ?? map.startTime
-    if (wCol === undefined || dCol === undefined) return { error: 'unrecognised' }
-    if (map.weightKg !== undefined) fileUnit = 'kg'
-    else if (map.weightLb !== undefined) fileUnit = 'lb'
+    if ((map.weightKg === undefined && map.weightLb === undefined && map.weight === undefined)
+      || dCol === undefined) return { error: 'unrecognised' }
     for (let i = 1; i < rows.length; i++) {
       const when = parseWhen(String(rows[i][dCol] ?? ''))
-      const w = num(rows[i][wCol])
-      if (!when || !w) continue
-      out.set(when.d, { w, t: new Date(when.d).getTime() + (when.t ?? 0) })
+      const cell = field => map[field] === undefined ? '' : String(rows[i][map[field]] ?? '').trim()
+      const kgRaw = cell('weightKg'), lbRaw = cell('weightLb'), genericRaw = cell('weight')
+      if (kgRaw && lbRaw) { unsafe('Both kg and lb weight columns are populated'); continue }
+      let raw = null, rowUnit = ''
+      if (kgRaw) { raw = rawNum(kgRaw); rowUnit = 'kg' }
+      else if (lbRaw) { raw = rawNum(lbRaw); rowUnit = 'lb' }
+      else if (genericRaw) { raw = rawNum(genericRaw); rowUnit = normalizeWeightUnit(cell('weightUnit')) }
+      if (raw === null) continue
+      add(when, raw, rowUnit, when ? new Date(when.d).getTime() + (when.t ?? 0) : null)
     }
   }
 
-  if (!out.size) return { error: 'unrecognised' }
-  const converted = !!fileUnit && fileUnit !== unit
-  const conv = converted
-    ? (fileUnit === 'lb' ? x => Math.round(x * LB_TO_KG * 10) / 10 : x => Math.round(x / LB_TO_KG * 10) / 10)
-    : x => Math.round(x * 10) / 10
+  const fileUnit = sawLb && !sawKg ? 'lb' : sawKg && !sawLb ? 'kg' : ''
+  const mixedUnits = sawLb && sawKg
   const dates = [...out.keys()].sort()
+  if (!out.size && !unsafeRows) return { error: 'unrecognised' }
   return {
-    kind: 'bodyweight', source: 'Apple Health',
-    bodyweight: dates.map(d => ({ d, w: conv(out.get(d).w), t: out.get(d).t || new Date(d).getTime() })),
-    fileUnit, converted, from: dates[0], to: dates[dates.length - 1],
+    kind: 'bodyweight', source: s.includes('HKQuantityTypeIdentifierBodyMass') ? 'Apple Health' : null,
+    bodyweight: dates.map(d => ({ d, w: out.get(d).w, t: out.get(d).t || new Date(d).getTime() })),
+    destinationUnit: unit, fileUnit, mixedUnits, converted, unsafeRows, unsafeReasons,
+    from: dates[0] || null, to: dates[dates.length - 1] || null,
   }
 }
 
@@ -557,6 +657,7 @@ export function parseImport(text, opts) {
 
 /** Merge into state. Existing days win — importing twice never duplicates a workout. */
 export function mergeImport(S, parsed) {
+  if (!canConfirmImport(parsed, S.unit)) return { error: 'stale-unit', added: 0, skipped: 0 }
   if (parsed.kind === 'bodyweight') {
     const have = new Set(S.bodyweight.map(b => b.d))
     const fresh = parsed.bodyweight.filter(b => !have.has(b.d))
@@ -571,8 +672,15 @@ export function mergeImport(S, parsed) {
   S.workouts = [...S.workouts, ...fresh].sort((a, b) => (a.d < b.d ? -1 : 1))
   // seed the weight suggestions from the newest imported set of each lift
   fresh.forEach(w => w.entries.forEach(e => {
-    const mx = Math.max(0, ...e.sets.map(s => s.w || 0), e.topW || 0)
+    const mx = e.topW || 0
     if (mx > 0) { const cur = S.exWeights[e.id]; if (!cur || w.d >= cur.d) S.exWeights[e.id] = { w: mx, d: w.d } }
   }))
   return { added: fresh.length, skipped: parsed.workouts.length - fresh.length }
+}
+
+/** A preview is valid only while its destination still matches the live profile unit. */
+export function canConfirmImport(parsed, unit) {
+  const liveUnit = normalizeWeightUnit(unit)
+  if (!parsed || !liveUnit || parsed.destinationUnit !== liveUnit) return false
+  return parsed.kind === 'bodyweight' ? parsed.bodyweight?.length > 0 : parsed.workouts?.length > 0
 }
