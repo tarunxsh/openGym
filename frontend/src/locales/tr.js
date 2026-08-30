@@ -512,6 +512,8 @@ export default {
   'Hold logged': 'Tutuş kaydedildi',
   'Longest hold per workout': 'Antrenman başına en uzun tutuş',
   'Progression': 'İlerleme',
+  'AMRAP': 'AMRAP', 'No AMRAP role': 'AMRAP rolü yok',
+  'Decrease AMRAP target': 'AMRAP hedefini azalt', 'Increase AMRAP target': 'AMRAP hedefini artır',
   'Rule': 'Kural',
   'Follow the routine ({0})': 'Rutini izle ({0})',
   'Applies to every exercise in this routine that does not set its own rule.': 'Bu rutinde kendi kuralını belirlemeyen her egzersiz için geçerlidir.',

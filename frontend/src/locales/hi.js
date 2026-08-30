@@ -512,6 +512,8 @@ export default {
   'Hold logged': 'होल्ड दर्ज हुआ',
   'Longest hold per workout': 'प्रति वर्कआउट सबसे लंबा होल्ड',
   'Progression': 'प्रोग्रेशन',
+  'AMRAP': 'AMRAP', 'No AMRAP role': 'कोई AMRAP भूमिका नहीं',
+  'Decrease AMRAP target': 'AMRAP लक्ष्य घटाएँ', 'Increase AMRAP target': 'AMRAP लक्ष्य बढ़ाएँ',
   'Rule': 'नियम',
   'Follow the routine ({0})': 'रूटीन का पालन करें ({0})',
   'Applies to every exercise in this routine that does not set its own rule.': 'इस रूटीन के हर उस व्यायाम पर लागू, जिसका अपना नियम नहीं है।',

@@ -530,6 +530,8 @@ export default {
   'Hold logged': 'Haltezeit gespeichert',
   'Longest hold per workout': 'Längste Haltezeit pro Training',
   'Progression': 'Progression',
+  'AMRAP': 'AMRAP', 'No AMRAP role': 'Keine AMRAP-Rolle',
+  'Decrease AMRAP target': 'AMRAP-Ziel verringern', 'Increase AMRAP target': 'AMRAP-Ziel erhöhen',
   'Rule': 'Regel',
   'Follow the routine ({0})': 'Der Routine folgen ({0})',
   'Applies to every exercise in this routine that does not set its own rule.': 'Gilt für jede Übung dieser Routine, die keine eigene Regel hat.',

@@ -512,6 +512,8 @@ export default {
   'Hold logged': 'Tenuta registrata',
   'Longest hold per workout': 'Tenuta più lunga per allenamento',
   'Progression': 'Progressione',
+  'AMRAP': 'AMRAP', 'No AMRAP role': 'Nessun ruolo AMRAP',
+  'Decrease AMRAP target': 'Riduci obiettivo AMRAP', 'Increase AMRAP target': 'Aumenta obiettivo AMRAP',
   'Rule': 'Regola',
   'Follow the routine ({0})': 'Segui la scheda ({0})',
   'Applies to every exercise in this routine that does not set its own rule.': 'Vale per ogni esercizio di questa scheda che non imposta una regola propria.',

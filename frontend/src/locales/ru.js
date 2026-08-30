@@ -512,6 +512,8 @@ export default {
   'Hold logged': 'Удержание записано',
   'Longest hold per workout': 'Самое долгое удержание за тренировку',
   'Progression': 'Прогрессия',
+  'AMRAP': 'AMRAP', 'No AMRAP role': 'Нет роли AMRAP',
+  'Decrease AMRAP target': 'Уменьшить цель AMRAP', 'Increase AMRAP target': 'Увеличить цель AMRAP',
   'Rule': 'Правило',
   'Follow the routine ({0})': 'Как в программе ({0})',
   'Applies to every exercise in this routine that does not set its own rule.': 'Действует для всех упражнений программы, у которых нет своего правила.',

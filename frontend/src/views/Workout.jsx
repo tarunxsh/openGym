@@ -15,7 +15,12 @@ import Icon from '../components/Icon.jsx'
 import { Button, Check, NumberField } from '../components/ui.jsx'
 import { nextPrescription, applyPrescription, defaultIncrement } from '../lib/progression.js'
 import { glyphOf } from '../lib/glyphs.js'
-import { isWarmupRow, isDropSet, isRestPauseSet, dropsOf, clustersOf, addDrop, addCluster, removeDropAt, removeClusterAt, setDropAt, setClusterAt, nextDropWeight, nextBurstReps } from '../lib/workout-model.js'
+import {
+  isWarmupRow, isDropSet, isRestPauseSet, dropsOf, clustersOf, addDrop, addCluster,
+  removeDropAt, removeClusterAt, setDropAt, setClusterAt, nextDropWeight, nextBurstReps,
+  isAmrapRoleEligibleSet, amrapRoleForSet, isAmrapProgressionAllowed,
+  amrapTargetForSet, cycleAmrapRole, appendSetWithAmrapRoles, seedAmrapRoles, modeForSet,
+} from '../lib/workout-model.js'
 
 /* ---------- start chooser (no active workout) ---------- */
 function StartChooser() {
@@ -90,6 +95,14 @@ function ExerciseBlock({ entryIdx, compact, onToggle, onField, onAddSet, onRemov
   const setClusterField = (i, ci, v) => mutSet(i, row => {
     const delta = (Number(v) || 0) - (clustersOf(row)[ci]?.r || 0)
     return { ...setClusterAt(row, ci, { r: v }), r: Math.max(0, (row.r || 0) + delta) }
+  })
+  const cycleRole = i => update(s => {
+    const current = s.active.entries[entryIdx]
+    s.active.entries[entryIdx] = cycleAmrapRole(current, i)
+  }, true)
+  const bumpAmrapTarget = (i, dir) => mutSet(i, row => {
+    const step = modeForSet(row, entry.target || {}) === 'time' ? 5 : repStep(cfg)
+    return { ...row, amrapTarget: Math.max(1, amrapTargetForSet(entry, i) + dir * step) }
   })
   const ex = exOr(entry.id)
   const mode = modeOf({ ...(entry.target || {}), id: entry.id })
@@ -203,6 +216,19 @@ function ExerciseBlock({ entryIdx, compact, onToggle, onField, onAddSet, onRemov
         const isFirstWarmup = warm && !warmBefore
         // Numbering restarts per phase: with two warm-ups the first work set reads 1, not 3.
         const phaseNum = entry.sets.slice(0, i + 1).filter(x => isWarmupRow(x) === warm).length
+        const amrapEligible = isAmrapRoleEligibleSet(entry, i)
+        const amrapRole = amrapEligible
+          ? amrapRoleForSet(entry, i, isAmrapProgressionAllowed(entry))
+          : null
+        const progressionAllowed = isAmrapProgressionAllowed(entry)
+        const amrapLabel = t('AMRAP')
+        const noRoleLabel = t('No AMRAP role')
+        const progressionLabel = t('Progression')
+        const amrapNext = amrapRole === 'none'
+          ? amrapLabel
+          : amrapRole === 'amrap' && progressionAllowed ? progressionLabel : noRoleLabel
+        const amrapCurrent = amrapRole === 'progression' ? progressionLabel : amrapRole === 'amrap' ? amrapLabel : noRoleLabel
+        const amrapText = amrapRole === 'progression' ? `★ ${amrapLabel}` : amrapRole === 'amrap' ? amrapLabel : `+ ${amrapLabel}`
         return <div key={i}>
           {isFirstWarmup && <div className="setph">{t('Warm-up')}</div>}
           {!warm && warmBefore && <div className="setsep" />}
@@ -219,6 +245,16 @@ function ExerciseBlock({ entryIdx, compact, onToggle, onField, onAddSet, onRemov
               disabled={entry.sets.length <= 1} onClick={() => onRemoveSetAt(i)}><Icon name="xmark" /></button>}
             <Check checked={s.done} onChange={() => onToggle(i)} />
           </div>
+          {amrapEligible && <div className="amrap-controls">
+            <button type="button" className={'amrap-role-control ' + amrapRole}
+              aria-label={`${t('Set')} ${phaseNum} · ${amrapCurrent}. ${t('Next')}: ${amrapNext}`}
+              onClick={() => cycleRole(i)}>{amrapText}</button>
+            {amrapRole !== 'none' && <span className="amrap-target">
+              <button type="button" aria-label={t('Decrease AMRAP target')} onClick={() => bumpAmrapTarget(i, -1)}><Icon name="minus" /></button>
+              <span>{amrapTargetForSet(entry, i)}{modeForSet(s, entry.target || {}) === 'time' ? 's' : ''}</span>
+              <button type="button" aria-label={t('Increase AMRAP target')} onClick={() => bumpAmrapTarget(i, 1)}><Icon name="plus" /></button>
+            </span>}
+          </div>}
           {/* Drop-sets and rest-pause bursts extend this same row — no long rest, no new set.
               A planned exercise arrives with these already filled in (applyIntensifierPlan);
               every value here is just as editable as the main row's own weight/reps. */}
@@ -323,9 +359,12 @@ function ActiveWorkout() {
   const addSet = idx => mutEntry(idx, e => {
     const l = e.sets[e.sets.length - 1]
     const m = modeOf({ ...(e.target || {}), id: e.id })
-    if (m === 'cardio') e.sets.push({ min: l ? l.min : (e.target.min || 20), speed: l ? l.speed : (e.target.speed || 8), done: false })
-    else if (m === 'time') e.sets.push({ sec: l ? l.sec : (e.target.sec || 45), w: l ? (l.w || 0) : (e.target.weight || 0), done: false })
-    else e.sets.push({ w: l ? l.w : 0, r: l ? l.r : e.target.reps, done: false })
+    const next = m === 'cardio'
+      ? { min: l ? l.min : (e.target.min || 20), speed: l ? l.speed : (e.target.speed || 8), done: false }
+      : m === 'time'
+        ? { sec: l ? l.sec : (e.target.sec || 45), w: l ? (l.w || 0) : (e.target.weight || 0), done: false }
+        : { w: l ? l.w : 0, r: l ? l.r : e.target.reps, done: false }
+    e.sets = appendSetWithAmrapRoles(e, next).sets
   })
   const removeSet = idx => mutEntry(idx, e => { if (e.sets.length > 1) e.sets.pop() })
   const addWarmup = idx => mutEntry(idx, e => {
@@ -530,8 +569,10 @@ function ActiveWorkout() {
         const plan = freestyle ? null : nextPrescription(s, full, s.routines.find(r => r.id === s.active.routineId))
         const sets = buildSets(s, full, { step: defaultIncrement(ex.id, s.unit), ...(freestyle ? { preferLast: true } : {}) })
         const progressed = freestyle ? sets : applyPrescription(sets, plan, defaultIncrement(ex.id, s.unit))
+        const target = { ...cfg, ...(plan?.policy ? { prog: plan.policy } : {}) }
+        const planned = applyIntensifierPlan(progressed, full)
         const insertAt = insertionIndexAfterCurrentUnit(supersetUnits(s.active.entries), s.active.cur, s.active.entries.length)
-        s.active.entries.splice(insertAt, 0, { id: ex.id, target: { ...cfg }, plan, sets: applyIntensifierPlan(progressed, full) })
+        s.active.entries.splice(insertAt, 0, { id: ex.id, target, plan, sets: seedAmrapRoles(planned, target, plan?.policy || target.prog) })
         s.active.cur = insertAt
         useUI.getState().shiftRestOwner(insertAt, 1)
       }), null, routine, seed)
