@@ -131,6 +131,13 @@ async function toggleSet(index) {
   await act(async () => { checkbox.dispatchEvent(new dom.Event('click', { bubbles: true })) })
 }
 
+async function pressProgression(index = 0) {
+  const button = container.querySelectorAll('.progline')[index]
+  expect(button).toBeTruthy()
+  await act(async () => { button.dispatchEvent(new dom.Event('click', { bubbles: true })) })
+  return button
+}
+
 async function requestDiscard() {
   const button = container.querySelector('button[aria-label="Discard"]')
   expect(button).toBeTruthy()
@@ -379,6 +386,107 @@ describe('Workout add exercise flow', () => {
       'current-group', 'current-group',
     ])
     expect(mocks.S.active.cur).toBe(2)
+  })
+})
+
+describe('progression guidance', () => {
+  const plan = {
+    policy: 'linear', kind: 'up', weight: 62.5,
+    why: ['Every rep last time — {0} {1} more.', 2.5, 'kg'],
+  }
+
+  it('labels the visible outcome with the policy that calculated it', async () => {
+    await mount([exercise('plain-bench', [false, false, false], { plan })])
+
+    expect(container.querySelector('.progline')?.textContent)
+      .toContain('Linear progression · Every rep last time — 2.5 kg more.')
+  })
+
+  it('opens settings for the exact pressed entry in a grouped unit', async () => {
+    const first = exercise('plain-bench', [false], { sg: 'group', plan })
+    const second = exercise('plain-bench', [false], {
+      sg: 'group', plan,
+      target: { mode: 'reps', reps: 8, weight: 80, bodyweight: false },
+    })
+    const routine = {
+      id: 'routine-1', name: 'Test routine', prog: 'linear',
+      ex: [{ id: first.id, ...first.target }, { id: second.id, ...second.target }],
+    }
+    await mount([first, second], 0, {
+      active: { routineId: routine.id },
+      routines: [routine],
+    })
+    const firstBefore = structuredClone(mocks.S.active.entries[0])
+
+    const button = await pressProgression(1)
+
+    expect(button.tagName).toBe('BUTTON')
+    expect(button.getAttribute('type')).toBe('button')
+    expect(button.getAttribute('aria-label')).toBe('Open progression settings')
+    expect(mocks.exConfigSheet).toHaveBeenCalledOnce()
+    expect(mocks.exConfigSheet.mock.calls[0][1]).toEqual(second.target)
+    expect(mocks.exConfigSheet.mock.calls[0][4]).toEqual(routine)
+
+    await act(async () => {
+      mocks.exConfigSheet.mock.calls[0][2]({ ...second.target, prog: 'double', repsMin: 6 })
+    })
+    expect(mocks.S.active.entries[0]).toEqual(firstBefore)
+    expect(mocks.S.active.entries[1].target.prog).toBe('double')
+    expect(mocks.S.active.cur).toBe(0)
+  })
+
+  it('does not save into a different duplicate occurrence after the entry list shifts', async () => {
+    const first = exercise('plain-bench', [false], { plan, target: { mode: 'reps', reps: 5, weight: 60, marker: 'first' } })
+    const second = exercise('plain-bench', [false], { plan, target: { mode: 'reps', reps: 8, weight: 80, marker: 'second' } })
+    const third = exercise('plain-bench', [false], { plan, target: { mode: 'reps', reps: 10, weight: 100, marker: 'third' } })
+    await mount([first, second, third], 1, {
+      active: { routineId: 'routine-1' },
+      routines: [{ id: 'routine-1', name: 'Test routine', prog: 'linear', ex: [] }],
+    })
+    await pressProgression()
+    const save = mocks.exConfigSheet.mock.calls[0][2]
+
+    mocks.S.active.entries.splice(0, 1)
+    await act(async () => { save({ ...second.target, prog: 'double', repsMin: 6 }) })
+
+    expect(mocks.S.active.entries.map(entry => entry.target.marker)).toEqual(['second', 'third'])
+    expect(mocks.S.active.entries[0].target.prog).toBeUndefined()
+    expect(mocks.S.active.entries[1].target.prog).toBeUndefined()
+  })
+
+  it('preserves completed rows while applying a changed policy to pending rows', async () => {
+    const entry = exercise('plain-bench', [true, false], { plan })
+    entry.sets[0].note = 'logged row must survive'
+    const routine = {
+      id: 'routine-1', name: 'Test routine', prog: 'linear',
+      ex: [{ id: entry.id, ...entry.target }],
+    }
+    await mount([entry], 0, {
+      active: { routineId: routine.id },
+      routines: [routine],
+      workouts: [{
+        d: '2026-08-27',
+        entries: [{
+          id: entry.id,
+          target: { sets: 2, reps: 5, weight: 60 },
+          sets: [{ w: 60, r: 5, done: true }, { w: 60, r: 5, done: true }],
+        }],
+      }],
+    })
+    const completedBefore = structuredClone(mocks.S.active.entries[0].sets[0])
+    await pressProgression()
+
+    await act(async () => {
+      mocks.exConfigSheet.mock.calls[0][2]({ ...entry.target, prog: 'double', repsMin: 3 })
+      root.render(React.createElement(Workout))
+    })
+
+    const saved = mocks.S.active.entries[0]
+    expect(saved.target.prog).toBe('double')
+    expect(saved.sets[0]).toEqual(completedBefore)
+    expect(saved.sets[1]).toEqual({ w: 62.5, r: 3, done: false })
+    expect(container.querySelector('.progline')?.textContent)
+      .toContain('Double progression · Top of the rep range in every set — 2.5 kg more, back to 3 reps.')
   })
 })
 
