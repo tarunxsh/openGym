@@ -130,6 +130,33 @@ describe('strengthExerciseRows', () => {
     expect(benchRow.decay).toBeCloseTo(benchDecay, 4)
     expect(benchRow.current).toBeCloseTo(Math.round(102 * benchDecay * 10) / 10, 2)
   })
+
+  it('takes the strongest retained session instead of decaying the raw best from the latest work date', () => {
+    const oldHeavy = { id: 'bench', sets: [{ phase: 'work', w: 100, r: 5, done: true }] }
+    const recentLight = { id: 'bench', sets: [{ phase: 'work', w: 50, r: 5, done: true }] }
+    const row = strengthExerciseRows(unitState([workout(30, [oldHeavy]), workout(3, [recentLight])]), NOW)[0]
+    const expectedCurrent = 116.7 * 0.5 ** (16 / 28)
+    expect(row.est).toBe(116.7)
+    expect(row.current).toBe(Math.round(expectedCurrent * 10) / 10)
+    expect(row.decay).toBeCloseTo(expectedCurrent / 116.7, 6)
+  })
+
+  it('implements the plateau, half-life, floor, future clamp, and invalid-now omission', () => {
+    const rowAt = days => strengthExerciseRows(unitState([workout(days, [squat])]), NOW)[0]
+    expect(rowAt(14).decay).toBe(1)
+    expect(rowAt(42).decay).toBeCloseTo(0.5, 8)
+    expect(rowAt(400).decay).toBe(0.5)
+    expect(rowAt(-2).decay).toBe(1)
+    expect(strengthExerciseRows(unitState([workout(3, [squat])]), NaN)).toEqual([])
+  })
+
+  it('aggregates duplicate occurrences into one strength row', () => {
+    const lighter = { id: 'bench', sets: [{ phase: 'work', w: 80, r: 5, done: true }] }
+    const heavier = { id: 'bench', sets: [{ phase: 'work', w: 100, r: 5, done: true }] }
+    const rows = strengthExerciseRows(unitState([workout(3, [lighter, heavier])]), NOW)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ id: 'bench', est: 116.7, current: 116.7 })
+  })
 })
 
 describe('strengthExerciseRowsForMuscle', () => {
@@ -157,6 +184,18 @@ describe('strengthExerciseRowsForMuscle', () => {
     expect(benchRow.primary).toBe('chest')
     expect(benchRow.decay).toBe(1)
     expect(benchRow.current).toBe(102)
+  })
+
+  it('uses the same strongest retained session in the selected-muscle rows', () => {
+    const oldHeavy = { id: 'bench', sets: [{ phase: 'work', w: 100, r: 5, done: true }] }
+    const recentLight = { id: 'bench', sets: [{ phase: 'work', w: 50, r: 5, done: true }] }
+    const row = strengthExerciseRowsForMuscle(
+      unitState([workout(30, [oldHeavy]), workout(3, [recentLight])]), NOW, 'chest',
+    )[0]
+    const expectedCurrent = 116.7 * 0.5 ** (16 / 28)
+    expect(row.est).toBe(116.7)
+    expect(row.current).toBe(Math.round(expectedCurrent * 10) / 10)
+    expect(row.decay).toBeCloseTo(expectedCurrent / 116.7, 6)
   })
 
   it('returns nothing for a muscle nothing trains', () => {

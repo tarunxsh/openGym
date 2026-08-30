@@ -1263,13 +1263,18 @@ function doFinishWorkout() {
   if (!A) return
   const prs = []
   const e1prs = []
-  A.entries.forEach(e => {
-    const mx = Math.max(0, ...e.sets.filter(s => s.done && !isWarmupRow(s)).map(s => s.w))
-    if (mx > 0 && mx > bestWeightFor(st, e.id)) prs.push(e.id)
+  const entriesById = new Map()
+  A.entries.forEach(entry => {
+    if (!entriesById.has(entry.id)) entriesById.set(entry.id, [])
+    entriesById.get(entry.id).push(entry)
+  })
+  entriesById.forEach((entries, id) => {
+    const mx = Math.max(0, ...entries.flatMap(entry => entry.sets.filter(s => s.done && !isWarmupRow(s)).map(s => s.w)))
+    if (mx > 0 && mx > bestWeightFor(st, id)) prs.push(id)
     // A heavier estimate without a heavier top set is its own kind of progress —
     // same weight for more reps. Reported separately so it can't be read as a load PR.
-    const rec = is1RMRecord(st, e.id, e)
-    if (rec && !prs.includes(e.id)) e1prs.push({ id: e.id, ...rec })
+    const rec = is1RMRecord(st, id, entries)
+    if (rec && !prs.includes(id)) e1prs.push({ id, ...rec })
   })
   const w = buildCompletedWorkout(A, {
     end: Date.now(),

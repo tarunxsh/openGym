@@ -17,9 +17,10 @@ describe('Stats mixed-entry metric contract', () => {
     expect(bestWeightForEntry(entry)).toBe(100)
   })
 
-  it('renders one clickable muscle exercise list rather than a duplicate non-clickable copy', () => {
+  it('renders one muscle exercise list without a dead click affordance', () => {
     expect((source.match(/muscleExercises\.length \? muscleExercises\.map\(row =>/g) || []).length).toBe(1)
-    expect(source).toContain('onClick={() => onExercise && onExercise(row.id)}')
+    expect(source).not.toContain('onExercise')
+    expect(source).not.toContain("cursor: 'pointer'")
   })
 
   it('uses the shared metric mode and row helpers rather than entryMode as a chart gate', () => {
