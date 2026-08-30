@@ -1056,7 +1056,8 @@ export function beginWorkout(routineId, bw) {
   const entries = (r ? r.ex : []).map(cfg => {
     const plan = nextPrescription(st, cfg, r)
     const step = defaultIncrement(cfg.id, st.unit)
-    const sets = applyIntensifierPlan(applyPrescription(buildSets(st, cfg, { step }), plan, step), cfg)
+    const buildOptions = plan.kind === 'off' ? { step, useTarget: true } : { step }
+    const sets = applyIntensifierPlan(applyPrescription(buildSets(st, cfg, buildOptions), plan, step), cfg)
     return { id: cfg.id, sg: cfg.sg, target: { ...cfg }, plan, sets }
   })
   update(s => {

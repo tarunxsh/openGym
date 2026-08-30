@@ -308,7 +308,10 @@ export function buildSets(S, cfg, options = {}) {
 export const MAX_PLANNED_WARMUPS = 5
 
 function buildWorkSets(S, cfg, options = {}) {
-  const last = lastEntryFor(S, cfg.id)
+  // Routine sessions with progression off use their configured target; freestyle and
+  // progression-enabled planned sessions keep their history-prefill behavior.
+  const useTarget = !!options.useTarget
+  const last = useTarget ? null : lastEntryFor(S, cfg.id)
   const n = Math.max(1, cfg.sets || 1)
   const mode = modeOf(cfg)
   const preferLast = !!options.preferLast
@@ -339,7 +342,9 @@ function buildWorkSets(S, cfg, options = {}) {
     const usable = prev && prev.r > 0 ? prev : null
     // Planned sessions may use the confirmed working weight, while freestyle should reproduce
     // the load of each matching set when that option is requested.
-    const w = preferLast && usable ? usable.w : (conf && conf.w > 0 ? conf.w : (usable ? usable.w : cfg.weight))
+    const w = useTarget
+      ? cfg.weight
+      : preferLast && usable ? usable.w : (conf && conf.w > 0 ? conf.w : (usable ? usable.w : cfg.weight))
     sets.push({ w, r: usable ? usable.r : cfg.reps, done: false })
   }
   return sets
