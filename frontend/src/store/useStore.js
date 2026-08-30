@@ -6,6 +6,7 @@ import { DEMO, DEMO_SEEDED } from '../lib/demo.js'
 import { guestAllowed } from '../lib/guest.js'
 import { MOBILE, nativeLoad, nativeSave, syncReminder, writeAutoBackup } from '../lib/mobile.js'
 import { loadRemote, chooseLocal, forgetRemote, connect } from '../lib/remote.js'
+import { normalizeDayPlan } from '../lib/history.js'
 
 const KEY = 'gym_state_v1'
 export const DEF = {
@@ -31,7 +32,7 @@ const clone = o => JSON.parse(JSON.stringify(o))
 function loadState() {
   try {
     const raw = localStorage.getItem(KEY)
-    if (raw) return Object.assign(clone(DEF), JSON.parse(raw))
+    if (raw) return Object.assign(clone(DEF), normalizeDayPlan(JSON.parse(raw)))
   } catch (e) { /* ignore */ }
   return clone(DEF)
 }
@@ -50,10 +51,11 @@ export const useStore = create((set, get) => {
   }
 
   const persist = (S, push = true) => {
-    S._ts = Date.now()
-    registerCustom(S.customEx)
-    localStorage.setItem(KEY, JSON.stringify(S))
-    set({ S })
+    const normalized = normalizeDayPlan(S)
+    normalized._ts = Date.now()
+    registerCustom(normalized.customEx)
+    localStorage.setItem(KEY, JSON.stringify(normalized))
+    set({ S: normalized })
     if (MOBILE) nativePersist()
     if (push && get().user) {
       clearTimeout(pushTm)
