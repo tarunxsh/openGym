@@ -10,6 +10,7 @@ import { t, exerciseNameFor } from '../lib/i18n.js'
 import { api } from '../lib/api.js'
 import { insertionIndexAfterCurrentUnit, nextUnfinishedUnit, setProgressHighWater, supersetFlowStep, restAfterSet, restOnRecheck } from '../lib/supersetFlow.js'
 import Media from '../components/Media.jsx'
+import SwipeToDelete from '../components/SwipeToDelete.jsx'
 import { startFlow, exercisePicker, exConfigSheet, exerciseDetailSheet, topWeightSheet, finishWorkout, workoutCompleteSheet, confirmSheet, exerciseNoteSheet, sessionNoteSheet } from '../sheets.jsx'
 import Icon from '../components/Icon.jsx'
 import { Button, Check, NumberField } from '../components/ui.jsx'
@@ -206,19 +207,32 @@ function ExerciseBlock({ entryIdx, compact, onToggle, onField, onAddSet, onRemov
         return <div key={i}>
           {isFirstWarmup && <div className="setph">{t('Warm-up')}</div>}
           {!warm && warmBefore && <div className="setsep" />}
-          <div className={'setrow' + (s.done ? ' done' : '') + (col3 ? ' eff3' : '')}>
-            <div className="n">{phaseNum}</div>
-            {cell(s, i, col1, 'w')}
-            {col2 && cell(s, i, col2, 'r')}
-            {col3 && cell(s, i, col3, 'eff')}
-            {/* A timed set is started, not typed: the timer counts the hold down and checks the
-                set off itself. The checkbox stays for anyone who timed it on their own watch. */}
-            {timed && <button className="setgo" aria-label={t('Start set')} disabled={s.done || !!working}
-              onClick={() => onStartTimed(i)}><Icon name="play" /></button>}
-            {warm && <button className="iconbtn" style={{ fontSize: 13 }} aria-label={t('Remove set')}
-              disabled={entry.sets.length <= 1} onClick={() => onRemoveSetAt(i)}><Icon name="xmark" /></button>}
-            <Check checked={s.done} onChange={() => onToggle(i)} />
-          </div>
+          {(() => {
+            const row = (
+              <div className={'setrow' + (s.done ? ' done' : '') + (col3 ? ' eff3' : '')}>
+                <div className="n">{phaseNum}</div>
+                {cell(s, i, col1, 'w')}
+                {col2 && cell(s, i, col2, 'r')}
+                {col3 && cell(s, i, col3, 'eff')}
+                {/* A timed set is started, not typed: the timer counts the hold down and checks
+                    the set off itself. The checkbox stays for anyone who timed it themselves. */}
+                {timed && <button className="setgo" aria-label={t('Start set')} disabled={s.done || !!working}
+                  onClick={() => onStartTimed(i)}><Icon name="play" /></button>}
+                {warm && <button className="iconbtn" style={{ fontSize: 13, marginRight: 4 }} aria-label={t('Remove set')}
+                  disabled={entry.sets.length <= 1} onClick={() => onRemoveSetAt(i)}><Icon name="xmark" /></button>}
+                <Check checked={s.done} onChange={() => onToggle(i)} />
+              </div>
+            )
+            // A warm-up row's per-row X sits between the reps stepper and the big
+            // done-checkbox — up to six live tap targets on one line, so a mis-tap is one
+            // thing away in either direction. Swipe is a second, much harder-to-miss way to
+            // undo a warm-up added by mistake; the X stays for anyone who prefers it. Work
+            // sets keep just the bottom "Remove set" button — no per-row X for swipe to save
+            // a tap over.
+            return warm
+              ? <SwipeToDelete deleteLabel={t('Remove set')} onDelete={() => entry.sets.length > 1 && onRemoveSetAt(i)}>{row}</SwipeToDelete>
+              : row
+          })()}
           {/* Drop-sets and rest-pause bursts extend this same row — no long rest, no new set.
               A planned exercise arrives with these already filled in (applyIntensifierPlan);
               every value here is just as editable as the main row's own weight/reps. */}
