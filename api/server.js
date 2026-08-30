@@ -28,6 +28,13 @@ const INVITE_ONLY = /^(1|true|yes|on)$/i.test(process.env.INVITE_ONLY || '');
 // out of is still the wrong front door (#42). Default ON, so existing instances are unchanged;
 // the polarity is inverted from INVITE_ONLY because the safe default here is the permissive one.
 const ALLOW_GUEST = !/^(0|false|no|off)$/i.test(process.env.ALLOW_GUEST || '');
+// Personal trainer: an operator switch to take the whole feature off an instance, parallel to the
+// upstream COACH_DISABLED. Off by default — the role on its own grants nobody access to anything
+// (only an accepted link does), so there is nothing here a fresh instance has to opt out of.
+const TRAINER_DISABLED = /^(1|true|yes|on)$/i.test(process.env.TRAINER_DISABLED || '');
+// Link codes die after two weeks. Long enough to hand one over in person or by message and have it
+// still work when the student gets round to it; short enough that one left in a chat log is dead.
+const LINK_CODE_DAYS = 14;
 // 90 days keeps someone who trains a few times a week permanently signed in without a stolen
 // cookie staying good for a year. Overridable because a family instance and one on the open
 // internet don't want the same number. Only affects cookies minted from now on — the expiry is
@@ -45,10 +52,12 @@ if (!fs.existsSync(secretFile)) fs.writeFileSync(secretFile, crypto.randomBytes(
 const SECRET = fs.readFileSync(secretFile, 'utf8').trim();
 
 const dbFile = path.join(DATA, 'db.json');
-let db = { users: [], creds: [], subs: [], invites: [] };
+let db = { users: [], creds: [], subs: [], invites: [], links: [], trainerInvites: [] };
 try { db = JSON.parse(fs.readFileSync(dbFile, 'utf8')); } catch {}
 db.subs = db.subs || [];
 db.invites = db.invites || [];
+db.links = db.links || [];
+db.trainerInvites = db.trainerInvites || [];
 const isAdmin = user => !!user && (user.admin === true || ADMIN_UIDS.includes(user.id));
 function saveDb() { atomicWrite(dbFile, JSON.stringify(db, null, 2)); }
 function atomicWrite(file, content) {
@@ -60,6 +69,9 @@ const stateFile = uid => path.join(DATA, 'state-' + uid.replace(/[^a-zA-Z0-9_-]/
 function readState(uid) {
   try { return JSON.parse(fs.readFileSync(stateFile(uid), 'utf8')); } catch { return null; }
 }
+// A student has at most one trainer (v1), so their id alone identifies the link — which is why
+// every lookup on either side of the relationship can go through this one helper.
+const readLink = studentId => db.links.find(l => l.studentId === studentId) || null;
 
 /* ---------- push notifications (Web Push / VAPID) ---------- */
 const vapidFile = path.join(DATA, 'vapid.json');
@@ -311,6 +323,23 @@ function requireAdmin(req, res) {
   return user;
 }
 const expireCookie = name => `${name}=; Path=/; Max-Age=0; HttpOnly;${SECURE} SameSite=Lax`;
+// Guard for the trainer-side routes, mirroring requireAdmin. Nothing is audited here: unlike
+// /api/admin/*, a 403 is the ordinary answer for everyone who simply never switched the role on,
+// so logging it would be logging the majority of the user base doing nothing.
+function requireTrainer(req, res) {
+  const user = readSession(req);
+  if (!user) { json(res, 401, { error: 'not signed in' }); return null; }
+  if (!user.trainer) { json(res, 403, { error: 'not a trainer' }); return null; }
+  return user;
+}
+// Resolve one of the caller's own students. "Not linked to you" and "no such account" have to be
+// the same answer: a trainer who could tell the two apart could walk the whole user table one id
+// at a time, and an id is the only input either check takes.
+function studentOf(trainer, id) {
+  if (!id || typeof id !== 'string') return null;
+  const link = db.links.find(l => l.trainerId === trainer.id && l.studentId === id);
+  return link ? db.users.find(u => u.id === link.studentId) || null : null;
+}
 function sessionCookie(user) {
   const fresh = `${COOKIE}=${makeSession(user)}; Path=/; Max-Age=${SESSION_DAYS * 86400}; HttpOnly;${SECURE} SameSite=Lax`;
   // Signing in also retires any pre-upgrade cookie, so nobody is left carrying an unprefixed one
@@ -521,17 +550,143 @@ if (AUDIT_ON) {
   setInterval(compactAudit, 3600000).unref();    // honour AUDIT_DAYS on an idle instance too
 }
 
+/* ---------- assigned plan: validation ---------- */
+// PUT /api/trainer/student/plan is the only place in this API where one person writes into
+// another's state file, so the payload is never merged in — every routine and every exercise is
+// rebuilt field by field from the lists below. A key that isn't on one of them cannot reach the
+// file, which is what stops a hand-rolled request from smuggling an `active` workout, an
+// `assignedBy` of its choosing or a `__proto__` into somebody else's data.
+//
+// The lists are exactly what the app itself writes: see frontend/src/lib/plan-share.js cleanEx()
+// (the same job, for the share/export file) and the ExConfig save() in sheets.jsx that produces
+// them. Exercise ids are NOT checked against a catalogue — the catalogue lives in the frontend
+// bundle, and an id the server can't resolve is already handled there (RoutineEdit renders it so
+// it can be deleted, parsePlan drops it on import).
+const EX_NUM = ['reps', 'weight', 'sec', 'min', 'speed', 'inc', 'repsMin', 'repsMax', 'rest'];
+const EX_BOOL = ['bodyweight', 'side'];
+const PROG = ['off', 'linear', 'greyskull', 'double', 'time'];   // POLICIES_FOR (progression.js), flattened
+const NUM_MAX = 100000;                                          // no rep scheme, load or interval is near this
+
+class PlanError extends Error {}
+const bad = msg => { throw new PlanError(msg); };
+function str(v, field, min, max) {
+  if (typeof v !== 'string') bad(field + ' must be text');
+  const s = v.trim();
+  if (s.length < min || s.length > max) bad(`${field} must be ${min}-${max} characters`);
+  return s;
+}
+// Coerces, then refuses anything that isn't a plain non-negative number: a negative weight or an
+// Infinity is a broken client, and silently clamping it would write a number nobody asked for
+// into a plan the student is going to train off.
+function num(v, field) {
+  const n = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() ? Number(v) : NaN);
+  if (!Number.isFinite(n) || n < 0 || n > NUM_MAX) bad(`${field} must be a number 0-${NUM_MAX}`);
+  return n;
+}
+
+function cleanExercise(e, where) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) bad(where + ' must be an object');
+  // Catalogue ids are four digits, but a user-created exercise is 'c' + uid() (sheets.jsx) —
+  // 14 characters, and the cap used to be 10, so any student who had ever made up an exercise
+  // could not be assigned a plan at all. 20 leaves room for a longer uid without inviting a
+  // key that is really a payload.
+  const out = { id: str(e.id, where + ' id', 1, 20) };
+  const sets = num(e.sets, where + ' sets');
+  if (!Number.isInteger(sets) || sets < 1 || sets > 20) bad(where + ' sets must be a whole number 1-20');
+  out.sets = sets;
+  // 'cardio' is derived from the exercise id and never stored, so only the two the config sheet
+  // actually writes are accepted here.
+  if (e.mode != null) {
+    if (e.mode !== 'reps' && e.mode !== 'time') bad(where + ' has an unknown mode');
+    out.mode = e.mode;
+  }
+  for (const k of EX_NUM) if (e[k] != null) out[k] = num(e[k], `${where} ${k}`);
+  for (const k of EX_BOOL) if (e[k] != null) {
+    if (typeof e[k] !== 'boolean') bad(`${where} ${k} must be true or false`);
+    out[k] = e[k];
+  }
+  if (e.prog != null && e.prog !== '') {
+    if (!PROG.includes(e.prog)) bad(where + ' has an unknown progression rule');
+    out.prog = e.prog;
+  }
+  if (e.sg != null && e.sg !== '') out.sg = str(e.sg, where + ' superset', 1, 40);
+  return out;
+}
+
+function cleanRoutine(r, i) {
+  const idx = 'routine ' + (i + 1);
+  if (!r || typeof r !== 'object' || Array.isArray(r)) bad(idx + ' must be an object');
+  // A rejected assignment lands in a toast in front of a trainer who has just been dragging
+  // routines around, and by then "routine 2" names nothing they can see. The name is what they
+  // recognise, so it is the label on every message except the one about the name itself — that
+  // one has no name to quote, which is exactly why it fired.
+  const nm = typeof r.name === 'string' ? r.name.trim() : '';
+  const where = nm && nm.length <= 60 ? `routine "${nm}"` : idx;
+  const out = { id: str(r.id, where + ' id', 1, 40), name: str(r.name, idx + ' name', 1, 60) };
+  // `emoji` has held an ICON KEY since the redesign ('figureStrength', 'kettlebell' — see
+  // frontend/src/lib/glyphs.js), the field only kept its name so old synced state stays
+  // readable. The old 8-character cap was sized for an emoji and rejected 3 of the 20 keys the
+  // picker offers — 'figureStrength' among them, which is the DEFAULT: every routine the current
+  // app creates was unassignable. 24 clears the longest key (14) with room for the next one.
+  if (r.emoji != null) out.emoji = str(r.emoji, where + ' icon', 0, 24);
+  if (r.prog != null && r.prog !== '') {
+    if (!PROG.includes(r.prog)) bad(where + ' has an unknown progression rule');
+    out.prog = r.prog;
+  }
+  // A deload routine must survive assignment as a deload: dropping the flag here would
+  // silently re-enrol the student's copy into automatic progression.
+  if (r.excludeFromProgression === true) out.excludeFromProgression = true;
+  if (!Array.isArray(r.ex) || r.ex.length < 1 || r.ex.length > 20) bad(where + ' needs 1-20 exercises');
+  out.ex = r.ex.map((e, j) => cleanExercise(e, `${where} exercise ${j + 1}`));
+  return out;
+}
+
+// Throws PlanError (→ 400) on anything it won't accept; returns the rebuilt plan otherwise.
+function cleanPlan(body) {
+  if (!Array.isArray(body.routines) || body.routines.length < 1 || body.routines.length > 20) {
+    bad('routines must be a list of 1-20');
+  }
+  const routines = body.routines.map((r, i) => cleanRoutine(r, i));
+  const ids = new Set();
+  for (const r of routines) {
+    if (ids.has(r.id)) bad('two routines share the id ' + r.id);
+    ids.add(r.id);
+  }
+  const w = body.week;
+  if (!w || typeof w !== 'object' || Array.isArray(w)) bad('week must be an object');
+  const week = {};
+  for (const k of Object.keys(w)) {
+    if (!/^[0-6]$/.test(k)) bad('week keys must be weekdays 0-6');
+    // An absent day IS the rest day (that's how the app stores one), so an explicit empty is
+    // taken the same way rather than written out as a day pointing at nothing.
+    if (w[k] == null || w[k] === '') continue;
+    if (typeof w[k] !== 'string' || !ids.has(w[k])) bad(`week day ${k} points at a routine that isn't in this plan`);
+    week[k] = w[k];
+  }
+  return { routines, week };
+}
+
+// Key order is not part of "is this the same routine": the copy in the student's state was
+// written by their app in whatever order it happened to build the object, ours is rebuilt field
+// by field above. Sorting every level is what makes the two comparable at all.
+function canonJSON(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v === undefined ? null : v);
+  if (Array.isArray(v)) return '[' + v.map(canonJSON).join(',') + ']';
+  return '{' + Object.keys(v).sort().filter(k => v[k] !== undefined)
+    .map(k => JSON.stringify(k) + ':' + canonJSON(v[k])).join(',') + '}';
+}
+
 /* ---------- routes ---------- */
 const routes = {
   'GET /api/health': async (req, res) => json(res, 200, { ok: true, users: db.users.length }),
 
   // Public config the login screen needs before anyone is signed in.
-  'GET /api/config': async (req, res) => json(res, 200, { invite_only: INVITE_ONLY, allow_guest: ALLOW_GUEST }),
+  'GET /api/config': async (req, res) => json(res, 200, { invite_only: INVITE_ONLY, allow_guest: ALLOW_GUEST, trainer_disabled: TRAINER_DISABLED }),
 
   'GET /api/me': async (req, res) => {
     const user = readSession(req);
     if (!user) return json(res, 401, { error: 'not signed in' });
-    json(res, 200, { user: { id: user.id, name: user.name, admin: isAdmin(user) } });
+    json(res, 200, { user: { id: user.id, name: user.name, admin: isAdmin(user), trainer: !!user.trainer } });
   },
 
   'POST /api/register/options': async (req, res) => {
@@ -606,7 +761,7 @@ const routes = {
     });
     saveDb();
     audit(req, 'auth.register.ok', { user, msg: invite ? invite.code : null });
-    json(res, 200, { user: { id: user.id, name: user.name, admin: isAdmin(user) } }, { 'Set-Cookie': sessionCookie(user) });
+    json(res, 200, { user: { id: user.id, name: user.name, admin: isAdmin(user), trainer: !!user.trainer } }, { 'Set-Cookie': sessionCookie(user) });
   },
 
   'POST /api/login/options': async (req, res) => {
@@ -667,7 +822,7 @@ const routes = {
       return json(res, 403, { error: 'this account has been disabled' });
     }
     audit(req, 'auth.login.ok', { user });
-    json(res, 200, { user: { id: user.id, name: user.name, admin: isAdmin(user) } }, { 'Set-Cookie': sessionCookie(user) });
+    json(res, 200, { user: { id: user.id, name: user.name, admin: isAdmin(user), trainer: !!user.trainer } }, { 'Set-Cookie': sessionCookie(user) });
   },
 
   // Reads the session purely so the sign-out can be recorded; the cookie is cleared either way.
@@ -818,10 +973,246 @@ const routes = {
     json(res, 200, { ok: true });
   },
 
+  /* ---------- personal trainer ---------- */
+  // Self-service, with no admin gate, because the role by itself opens nothing: a trainer with no
+  // accepted links sees exactly what any other user sees. Turning it off is deliberately reversible
+  // and leaves existing links standing — a link is a relationship between two people, and only one
+  // of those two ending it should end it, never a toggle either of them flicked by accident.
+  'POST /api/trainer/enable': async (req, res) => {
+    const user = readSession(req);
+    if (!user) return json(res, 401, { error: 'not signed in' });
+    const body = await readBody(req);
+    const on = !!body.on;
+    if (on) user.trainer = true; else delete user.trainer;
+    saveDb();
+    audit(req, on ? 'trainer.enable' : 'trainer.disable', { user });
+    json(res, 200, { ok: true, trainer: on });
+  },
+
+  'POST /api/trainer/invites/new': async (req, res) => {
+    const user = readSession(req);
+    if (!user) return json(res, 401, { error: 'not signed in' });
+    if (!user.trainer) return json(res, 403, { error: 'not a trainer' });
+    let code;
+    // Same 64 bits as an admin invite, for the same reason: nothing here is rate limited by design
+    // and /api/link/accept tells the caller whether a code is good, so the code has to be the part
+    // that isn't worth guessing. The PT- prefix is for the human holding it, not for validation —
+    // acceptance is an exact string compare, never a format check.
+    do { code = 'PT-' + crypto.randomBytes(8).toString('hex').toUpperCase(); } while (db.trainerInvites.some(i => i.code === code));
+    db.trainerInvites.push({ code, trainerId: user.id, created: new Date().toISOString() });
+    saveDb();
+    audit(req, 'trainer.invite.new', { user, msg: code });
+    json(res, 200, { code });
+  },
+
+  // Not gated on the role: someone who has just switched it off still needs to be able to pull back
+  // the codes they handed out while it was on.
+  'POST /api/trainer/invites/revoke': async (req, res) => {
+    const user = readSession(req);
+    if (!user) return json(res, 401, { error: 'not signed in' });
+    const body = await readBody(req);
+    const code = String(body.code || '').trim().toUpperCase();
+    // Scoped to the caller's own codes, so somebody else's code and a code that never existed give
+    // back the same answer and this can't be used to find out which codes are live.
+    const inv = db.trainerInvites.find(i => i.code === code && i.trainerId === user.id);
+    if (!inv) return json(res, 404, { error: 'no such code' });
+    if (inv.usedBy) return json(res, 400, { error: 'already used — cannot revoke' });
+    inv.revoked = true;
+    saveDb();
+    audit(req, 'trainer.invite.revoke', { user, msg: inv.code });
+    json(res, 200, { ok: true });
+  },
+
+  // The student calls this, never the trainer: typing in the code IS the consent, and consent that
+  // one side can give on the other's behalf isn't consent. Everything that is merely "this code is
+  // no good" answers with one message, so a stranger holding a code learns nothing from which of
+  // the checks it tripped; expiry is separated out only because it tells the student what to ask for.
+  'POST /api/link/accept': async (req, res) => {
+    const student = readSession(req);
+    if (!student) return json(res, 401, { error: 'not signed in' });
+    const body = await readBody(req);
+    const code = String(body.code || '').trim().toUpperCase();
+    const dead = { error: 'invalid or already used code' };
+    const inv = db.trainerInvites.find(i => i.code === code);
+    if (!inv || inv.usedBy || inv.revoked) return json(res, 404, dead);
+    if (Date.parse(inv.created) + LINK_CODE_DAYS * 86400000 < Date.now()) {
+      return json(res, 410, { error: 'this code has expired — ask your trainer for a new one' });
+    }
+    // The role can have been dropped, or the account disabled, long after the code went out.
+    const trainer = db.users.find(u => u.id === inv.trainerId);
+    if (!trainer || !trainer.trainer || trainer.disabled) return json(res, 404, dead);
+    if (trainer.id === student.id) return json(res, 400, { error: 'you cannot be your own trainer' });
+    if (readLink(student.id)) return json(res, 409, { error: 'you already have a trainer — unlink first' });
+    // created and acceptedAt are the same instant in v1 (a link only ever comes into being by being
+    // accepted); both are kept because the shape is what a future pending-invite flow would need.
+    const now = new Date().toISOString();
+    db.links.push({ trainerId: trainer.id, studentId: student.id, created: now, acceptedAt: now });
+    inv.usedBy = student.id; inv.usedAt = now;
+    saveDb();
+    audit(req, 'trainer.link.accept', { user: student, target: trainer });
+    await sendPush(trainer.id, { title: 'openGym', body: `${student.name} accepted your invite 🤝`, tag: 'trainer' });
+    json(res, 200, { trainer: { id: trainer.id, name: trainer.name } });
+  },
+
+  'GET /api/link': async (req, res) => {
+    const student = readSession(req);
+    if (!student) return json(res, 401, { error: 'not signed in' });
+    const link = readLink(student.id);
+    const trainer = link && db.users.find(u => u.id === link.trainerId);
+    // A link pointing at an account that is gone reads as no link rather than a dangling id.
+    if (!trainer) return json(res, 200, { trainer: null });
+    json(res, 200, { trainer: { id: trainer.id, name: trainer.name }, since: link.acceptedAt || link.created });
+  },
+
+  // Revocation is bilateral and takes effect immediately from either side. No history in v1: an
+  // unlinked student leaves no trace on the trainer's side beyond the audit entry.
+  'DELETE /api/link': async (req, res) => {
+    const student = readSession(req);
+    if (!student) return json(res, 401, { error: 'not signed in' });
+    const link = readLink(student.id);
+    if (!link) return json(res, 404, { error: 'no trainer linked' });
+    db.links = db.links.filter(l => l !== link);
+    saveDb();
+    audit(req, 'trainer.unlink', { user: student, target: db.users.find(u => u.id === link.trainerId) || { id: link.trainerId } });
+    json(res, 200, { ok: true });
+  },
+
+  'DELETE /api/trainer/student': async (req, res) => {
+    const trainer = readSession(req);
+    if (!trainer) return json(res, 401, { error: 'not signed in' });
+    const body = await readBody(req);
+    const link = db.links.find(l => l.trainerId === trainer.id && l.studentId === body.id);
+    if (!link) return json(res, 404, { error: 'no such student' });
+    db.links = db.links.filter(l => l !== link);
+    saveDb();
+    audit(req, 'trainer.unlink', { user: trainer, target: db.users.find(u => u.id === link.studentId) || { id: link.studentId } });
+    json(res, 200, { ok: true });
+  },
+
+  // "My students" — the same row /api/admin/users builds, derived the same way, restricted to the
+  // caller's own links and with every admin-only field (created, disabled, invitedBy, hasPush)
+  // left out. A trainer is not a small admin: they see what they were given a link for.
+  'GET /api/trainer/students': async (req, res) => {
+    const trainer = requireTrainer(req, res); if (!trainer) return;
+    const students = [];
+    for (const l of db.links) {
+      if (l.trainerId !== trainer.id) continue;
+      const u = db.users.find(x => x.id === l.studentId);
+      if (!u) continue;                       // link left pointing at a deleted account
+      const S = readState(u.id) || {};
+      const workouts = S.workouts || [];
+      const last = workouts[workouts.length - 1];
+      students.push({
+        id: u.id, name: u.name,
+        workouts: workouts.length,
+        lastWorkout: last ? last.d : null,
+        lastSync: S._ts || null,
+        live: livePresence(u.id)
+      });
+    }
+    json(res, 200, { students, now: Date.now() });
+  },
+
+  // Student context: the slice of their state the existing Plan/Stats/History screens read, and
+  // nothing else. Settings, the day-plan overrides, the reminder and the raw rest of the file
+  // never leave the server — this is a list of what a trainer may see, not a starting point to
+  // trim later. Body weight is the one opt-in: with shareBodyweight off the key is
+  // absent entirely rather than empty, so nothing downstream can read "shared, nothing logged".
+  'GET /api/trainer/student': async (req, res) => {
+    const trainer = requireTrainer(req, res); if (!trainer) return;
+    const student = studentOf(trainer, new URL(req.url, 'http://x').searchParams.get('id'));
+    if (!student) return json(res, 404, { error: 'no such student' });
+    const S = readState(student.id) || {};
+    const out = {
+      user: { id: student.id, name: student.name },
+      unit: S.unit || 'kg',
+      routines: S.routines || [],
+      week: S.week || {},
+      // Natural order, oldest first — unlike /api/admin/user this isn't a display list, it's the
+      // same array the student's own screens get, and those do their own ordering.
+      workouts: S.workouts || [],
+      lastSync: S._ts || null
+    };
+    if (S.shareBodyweight === true) out.bodyweight = S.bodyweight || [];
+    json(res, 200, out);
+  },
+
+  // Assigning a plan writes into another person's file, so two rules carry the whole endpoint:
+  // the payload is rebuilt field by field (cleanPlan) instead of merged, and only `routines` and
+  // `week` are replaced — everything else is read back and written out untouched, so an
+  // assignment can never cost a student a workout, a weigh-in or a setting.
+  'PUT /api/trainer/student/plan': async (req, res) => {
+    const trainer = requireTrainer(req, res); if (!trainer) return;
+    const body = await readBody(req);
+    const student = studentOf(trainer, body.id);
+    if (!student) return json(res, 404, { error: 'no such student' });
+    let plan;
+    try { plan = cleanPlan(body); }
+    catch (e) {
+      if (!(e instanceof PlanError)) throw e;
+      return json(res, 400, { error: e.message });
+    }
+    const raw = readState(student.id);
+    const cur = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+    // assignedBy is decided here and never read from the payload: left to the caller, a trainer
+    // could stamp their name on a routine the student wrote themselves, or take it off one they
+    // did assign. A routine that comes back unchanged keeps whatever it had — so re-sending the
+    // same plan is a no-op, not a re-labelling of the student's own work.
+    //
+    // "Unchanged" has to be judged on the REBUILT shape of both sides, which is why prev goes
+    // through cleanRoutine too. The student's file holds whatever their app wrote: a per-routine
+    // rest, a note on an exercise, a key a newer build added — none of which survive the rebuild.
+    // Comparing the raw prev called every one of those routines "changed" and stamped the
+    // trainer's name on work they had never touched. A prev cleanRoutine refuses (an old routine
+    // with no exercises, say) counts as changed: the plan the trainer actually sent is then what
+    // gets written, which is the safe side of that call.
+    //
+    // And when they ARE the same, what goes into the file is the student's ORIGINAL object, not
+    // our rebuild — otherwise a no-op assignment would quietly strip the very fields the compare
+    // just agreed to ignore, and the stamp it already carried (or the absence of one) with them.
+    // Neither side of the compare can hold an assignedBy: it isn't on cleanRoutine's allowlist,
+    // and `r` is only stamped once the answer is in.
+    const routines = plan.routines.map(r => {
+      const prev = (cur?.routines || []).find(x => x && x.id === r.id);
+      let same = false;
+      if (prev) {
+        try { same = canonJSON(cleanRoutine(prev, 0)) === canonJSON(r); }
+        catch (e) { if (!(e instanceof PlanError)) throw e; }
+      }
+      if (same) return prev;
+      r.assignedBy = trainer.id;
+      return r;
+    });
+    // Same clock the client stamps in useStore.persist(), because the student's next pullState()
+    // compares the two: a plan written with an older _ts than their local copy would be pushed
+    // straight back over on their next boot.
+    const ts = Date.now();
+    const next = { ...(cur || {}), routines, week: plan.week, _ts: ts };
+    atomicWrite(stateFile(student.id), JSON.stringify(next));
+    audit(req, 'trainer.plan.assign', { user: trainer, target: student, msg: `${plan.routines.length} routines` });
+    await sendPush(student.id, { title: 'openGym', body: `${trainer.name} updated your plan 💪`, tag: 'trainer' });
+    json(res, 200, { ok: true, routines: plan.routines.length, ts });
+  },
+
   /* ---------- admin dashboard ---------- */
   // One row per user, cheap enough for a personal instance (reads each state file once).
   'GET /api/admin/users': async (req, res) => {
     if (!requireAdmin(req, res)) return;
+    // One pass over the links rather than a find() per user: the count belongs to every row, and
+    // building it inside the map would be a scan of the whole link table per user. A link whose
+    // student account is gone is not counted, so the row agrees with the drill-down — that one
+    // resolves names and skips the dangling ones, and a row saying "3 students" over a sheet
+    // listing two would be the dashboard contradicting itself.
+    //
+    // Counted from the links, never from u.trainer: switching the role off deliberately leaves
+    // existing links standing (see POST /api/trainer/enable), so an ex-trainer still has people
+    // attached to them and that is precisely what an operator needs to be able to see.
+    const alive = new Set(db.users.map(u => u.id));
+    const studentCount = new Map();
+    for (const l of db.links) {
+      if (!alive.has(l.studentId)) continue;
+      studentCount.set(l.trainerId, (studentCount.get(l.trainerId) || 0) + 1);
+    }
     const users = db.users.map(u => {
       const S = readState(u.id) || {};
       const workouts = S.workouts || [];
@@ -829,6 +1220,7 @@ const routes = {
       return {
         id: u.id, name: u.name, created: u.created || null,
         disabled: !!u.disabled, admin: isAdmin(u), invitedBy: u.invitedBy || null,
+        trainer: !!u.trainer, students: studentCount.get(u.id) || 0,
         workouts: workouts.length,
         lastWorkout: last ? last.d : null,
         lastSync: S._ts || null,
@@ -839,21 +1231,38 @@ const routes = {
     json(res, 200, { users, invite_only: INVITE_ONLY, now: Date.now() });
   },
 
-  // Drill-down: full workout history + body-weight log for one user.
+  // Drill-down: full workout history + body-weight log for one user, plus both ends of the
+  // trainer relationship — who they coach and who coaches them — resolved to names here so the
+  // dashboard never has to hold the user table to render a link.
   'GET /api/admin/user': async (req, res) => {
     if (!requireAdmin(req, res)) return;
     const id = new URL(req.url, 'http://x').searchParams.get('id');
     const u = db.users.find(x => x.id === id);
     if (!u) return json(res, 404, { error: 'no such user' });
     const S = readState(u.id) || {};
-    json(res, 200, {
-      user: { id: u.id, name: u.name, created: u.created || null, disabled: !!u.disabled, admin: isAdmin(u), invitedBy: u.invitedBy || null },
+    // A link pointing at an account that is gone is dropped rather than shown as a bare id — the
+    // same call /api/link and /api/trainer/students already make.
+    const students = db.links
+      .filter(l => l.trainerId === u.id)
+      .map(l => db.users.find(x => x.id === l.studentId))
+      .filter(Boolean)
+      .map(s => ({ id: s.id, name: s.name }));
+    const link = readLink(u.id);
+    const theirTrainer = link && db.users.find(x => x.id === link.trainerId);
+    const out = {
+      user: { id: u.id, name: u.name, created: u.created || null, disabled: !!u.disabled, admin: isAdmin(u), trainer: !!u.trainer, invitedBy: u.invitedBy || null },
       unit: S.unit || 'kg',
       lastSync: S._ts || null,
       routines: (S.routines || []).map(r => ({ id: r.id, name: r.name, emoji: r.emoji, count: (r.ex || []).length })),
       bodyweight: S.bodyweight || [],
       workouts: (S.workouts || []).slice().reverse()   // newest first for display
-    });
+    };
+    // Present for a trainer (empty array included — "a trainer with nobody yet" is a state worth
+    // showing) and for anyone still holding links after switching the role off; absent entirely
+    // for an ordinary user, so the key itself is what says "this account coaches people".
+    if (u.trainer || students.length) out.students = students;
+    if (theirTrainer) out.trainerOf = { id: theirTrainer.id, name: theirTrainer.name };
+    json(res, 200, out);
   },
 
   'POST /api/admin/user/disable': async (req, res) => {
@@ -960,6 +1369,11 @@ http.createServer(async (req, res) => {
   }
   const url = new URL(req.url, 'http://x');
   const key = req.method + ' ' + url.pathname;
+  // With the feature switched off its routes have to be indistinguishable from routes that were
+  // never deployed, so they take the same 404 as any unknown path. Done here rather than per
+  // handler: it's one rule covering everything under those two prefixes, and there is no handler
+  // left to forget it in.
+  if (TRAINER_DISABLED && /^\/api\/(trainer|link)(\/|$)/.test(url.pathname)) return json(res, 404, { error: 'not found' });
   const handler = routes[key];
   if (!handler) return json(res, 404, { error: 'not found' });
   if (!csrfOk(req, key)) {

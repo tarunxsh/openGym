@@ -300,17 +300,24 @@ function useRoutineReorder(routineIdentity, exercises, onDrop) {
   return { listRef, drag, onClickCapture }
 }
 
-export default function RoutineEdit() {
+// `templateRoutineId` is passed only when App.jsx renders this editor directly for a routine-kind
+// template. In that mode the routine id comes from the prop (there is no /plan/r/:id route),
+// and navigation is governed entirely by the TemplateBanner — so this component never bounces to
+// /plan on its own (there is no /plan route in that context to bounce to).
+export default function RoutineEdit({ templateRoutineId } = {}) {
   const nav = useNavigate()
-  const { id } = useParams()
+  const { id: paramId } = useParams()
+  const id = templateRoutineId || paramId
+  const isTemplate = !!templateRoutineId
   const S = useStore(s => s.S)
   const update = useStore(s => s.update)
   const r = S.routines.find(x => x.id === id)
-  useEffect(() => { if (!r) nav('/plan') }, [!!r])
+  useEffect(() => { if (!r && !isTemplate) nav('/plan') }, [!!r, isTemplate])
   // Editing here has no explicit "save" — every field change persists immediately. A single
   // auto-backup on the way out (not per keystroke) covers the whole editing session, deletion
-  // included: this still unmounts after the delete button navigates away.
-  useEffect(() => () => useStore.getState().autoBackupNow(), [])
+  // included: this still unmounts after the delete button navigates away. Skipped in template
+  // mode: the S there is a throwaway scratch (tctx), not this device's own profile to back up.
+  useEffect(() => () => { if (!isTemplate) useStore.getState().autoBackupNow() }, [isTemplate])
   const edit = fn => update(s => { fn(s.routines.find(x => x.id === id).ex) })
   const reorder = useRoutineReorder(r, r?.ex || [], (sourceIndex, targetSlot) => {
     edit(exercises => { reorderRoutineUnit(exercises, sourceIndex, targetSlot) })
@@ -343,7 +350,9 @@ export default function RoutineEdit() {
 
   return <div className="narrow">
     <div className="hdr">
-      <button className="iconbtn" onClick={() => nav('/plan')} aria-label={t('Plan')}><Icon name="chevronLeft" /></button>
+      {/* In template mode the TemplateBanner is the only way out (there is no /plan route to go
+          back to), so the back button is hidden — the input just takes the leading space. */}
+      {!isTemplate && <button className="iconbtn" onClick={() => nav('/plan')} aria-label={t('Plan')}><Icon name="chevronLeft" /></button>}
       <div style={{ flex: 1, margin: '0 12px' }}>
         <input className="input" defaultValue={r.name} style={{ fontWeight: 600, fontSize: 20, letterSpacing: '-.021em' }}
           onChange={e => update(s => { s.routines.find(x => x.id === id).name = e.target.value.trim() || t('Routine') })} />
@@ -424,17 +433,23 @@ export default function RoutineEdit() {
 
     <div className="small dim row" style={{ margin: '10px 2px', gap: 5 }}><Icon name="link" style={{ fontSize: 13 }} />{t('Tap the link button on an exercise to superset it with the one above — you’ll do them back-to-back.')}</div>
     <Button variant="primary" onClick={() => exercisePicker(ex => exConfigSheet(ex, null, cfg => edit(x => { x.push({ id: ex.id, ...cfg }) }), null, r))} icon="plus">{t('Add exercise')}</Button>
-    <div style={{ height: 10 }} />
-    <Button variant="danger" onClick={() => confirmSheet({
-      title: t('Delete routine?'), message: t('“{0}” and its exercises will be removed.', r.name), confirmText: t('Delete'), danger: true,
-      onConfirm: () => {
-        update(s => {
-          s.routines = s.routines.filter(x => x.id !== id)
-          Object.keys(s.week).forEach(k => { if (s.week[k] === id) delete s.week[k] })
-          Object.keys(s.dayPlan).forEach(k => { if (s.dayPlan[k] === id) delete s.dayPlan[k] })
-        })
-        nav('/plan')
-      }
-    })}>{t('Delete routine')}</Button>
+    {/* Deleting is for a routine that lives in a plan. In template mode there is exactly one scratch
+        routine being built, and removing it would leave this editor with nothing to show and no
+        route to fall back to — the trainer discards a template through the TemplateBanner's Cancel
+        instead, so the button is hidden here. */}
+    {!isTemplate && <>
+      <div style={{ height: 10 }} />
+      <Button variant="danger" onClick={() => confirmSheet({
+        title: t('Delete routine?'), message: t('“{0}” and its exercises will be removed.', r.name), confirmText: t('Delete'), danger: true,
+        onConfirm: () => {
+          update(s => {
+            s.routines = s.routines.filter(x => x.id !== id)
+            Object.keys(s.week).forEach(k => { if (s.week[k] === id) delete s.week[k] })
+            Object.keys(s.dayPlan).forEach(k => { if (s.dayPlan[k] === id) delete s.dayPlan[k] })
+          })
+          nav('/plan')
+        }
+      })}>{t('Delete routine')}</Button>
+    </>}
   </div>
 }
