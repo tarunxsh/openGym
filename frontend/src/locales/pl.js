@@ -512,6 +512,8 @@ export default {
   'Hold logged': 'Zapisano izometrię',
   'Longest hold per workout': 'Najdłuższa izometria na trening',
   'Progression': 'Progresja',
+  'AMRAP': 'AMRAP', 'No AMRAP role': 'Brak roli AMRAP',
+  'Decrease AMRAP target': 'Zmniejsz cel AMRAP', 'Increase AMRAP target': 'Zwiększ cel AMRAP',
   'Rule': 'Zasada',
   'Follow the routine ({0})': 'Zgodnie z planem ({0})',
   'Applies to every exercise in this routine that does not set its own rule.': 'Dotyczy każdego ćwiczenia w tym planie, które nie ma własnej zasady.',

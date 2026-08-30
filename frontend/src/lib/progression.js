@@ -18,7 +18,9 @@
 
 import { modeOf, repStep, rerampWarmups } from './history.js'
 import { EXIDX } from './exercises.js'
-import { isWarmupRow } from './workout-model.js'
+import {
+  isWarmupRow, isAmrapRoleEligibleSet, amrapRoleForSet, amrapTargetForSet,
+} from './workout-model.js'
 
 export const POLICIES = ['off', 'linear', 'greyskull', 'double', 'time']
 
@@ -104,29 +106,58 @@ export function readSession(entry, fallback) {
   const mode = modeOf({ ...target, id: entry && entry.id })
   // Warm-up rows are prep, not the session: one filtered read beats guarding every consumer
   // below (an undone warm-up otherwise poisons `ok` forever and its reps drag `low`/`count`).
-  const sets = ((entry && entry.sets) || []).filter(s => !isWarmupRow(s))
+  const indexedSets = ((entry && entry.sets) || [])
+    .map((set, index) => ({ set, index }))
+    .filter(item => !isWarmupRow(item.set))
+  const sets = indexedSets.map(item => item.set)
   const planned = target.sets || sets.length
   const enough = sets.length >= planned
+  const effectivePolicy = target.prog || fallback?.prog || null
+  const amrapAware = effectivePolicy === 'greyskull'
+  const roleRows = indexedSets.map(item => ({
+    ...item,
+    role: isAmrapRoleEligibleSet(entry, item.index)
+      ? amrapRoleForSet(entry, item.index, amrapAware)
+      : null,
+  }))
+  const drivers = amrapAware ? roleRows.filter(row => row.role === 'progression') : []
+  const driver = drivers.length === 1 ? drivers[0] : null
+  const noAmrapDriver = amrapAware && !driver
+  const progressionRows = amrapAware
+    ? roleRows.filter(row => row.role === 'none' || row.role === 'progression')
+    : roleRows
 
   if (mode === 'time') {
-    const goal = target.sec || 0
-    const held = sets.map(s => (s.done ? (s.sec || 0) : 0))
+    const goal = amrapAware && driver ? amrapTargetForSet(entry, driver.index) : target.sec || 0
+    const fixedGoal = target.sec || 0
+    const held = progressionRows.map(row => (row.set.done ? (row.set.sec || 0) : 0))
+    const driverHeld = driver?.set.done ? (driver.set.sec || 0) : 0
+    const fixedHeld = progressionRows.filter(row => row.role !== 'progression')
+      .map(row => (row.set.done ? (row.set.sec || 0) : 0))
     return {
       mode, goal, held,
-      weight: Math.max(0, ...sets.filter(s => s.done).map(s => s.w || 0)),
+      weight: driver ? (driver.set.w || 0) : Math.max(0, ...sets.filter(s => s.done).map(s => s.w || 0)),
       best: Math.max(0, ...held),
-      ok: goal > 0 && enough && held.length > 0 && held.every(h => h >= goal)
+      amrap: amrapAware ? driverHeld : (held.at(-1) || 0), noAmrapDriver,
+      ok: goal > 0 && enough && held.length > 0 && !noAmrapDriver
+        && fixedHeld.every(value => value >= fixedGoal) && (!amrapAware || driverHeld >= goal),
     }
   }
-  const goal = target.reps || 0
-  const reps = sets.map(s => (s.done ? (s.r || 0) : 0))
+  const goal = amrapAware && driver ? amrapTargetForSet(entry, driver.index) : target.reps || 0
+  const fixedGoal = target.reps || 0
+  const reps = progressionRows.map(row => (row.set.done ? (row.set.r || 0) : 0))
+  const driverReps = driver?.set.done ? (driver.set.r || 0) : 0
+  const fixedReps = progressionRows.filter(row => row.role !== 'progression')
+    .map(row => (row.set.done ? (row.set.r || 0) : 0))
   return {
     mode, goal, reps,
-    weight: Math.max(0, ...sets.filter(s => s.done).map(s => s.w || 0)),
+    weight: driver ? (driver.set.w || 0) : Math.max(0, ...sets.filter(s => s.done).map(s => s.w || 0)),
     count: reps.length,                                   // the dimension bodyweight work grows (#33)
     low: reps.length ? Math.min(...reps) : 0,
-    amrap: reps.length ? reps[reps.length - 1] : 0,       // Greyskull's final set
-    ok: goal > 0 && enough && reps.length > 0 && reps.every(r => r >= goal)
+    amrap: amrapAware ? driverReps : (reps.at(-1) || 0),
+    noAmrapDriver,
+    ok: goal > 0 && enough && reps.length > 0 && !noAmrapDriver
+      && fixedReps.every(value => value >= fixedGoal) && (!amrapAware || driverReps >= goal),
   }
 }
 
@@ -171,6 +202,15 @@ export function nextPrescription(S, cfg, routine) {
 
   const stalls = stallCount(sessions)
   const deloadAt = DELOAD_AFTER[policy] || 3
+
+  if (last.noAmrapDriver) {
+    return {
+      policy, kind: 'hold', weight: mode === 'reps' ? (last.weight || cfg.weight) : undefined,
+      reps: mode === 'reps' ? (last.goal || cfg.reps) : undefined,
+      sec: mode === 'time' ? (last.goal || cfg.sec) : undefined,
+      why: ['No progression-driver set — hold the current target.'],
+    }
+  }
 
   if (mode === 'time') {
     if (last.ok) {
@@ -277,7 +317,15 @@ export function applyPrescription(sets, p, step = 2.5) {
     // `type` is kept: that's the exercise's plan (every set is a drop-set/rest-pause), not
     // something this particular row logged.
     const { drops, clusters, ...plainSeed } = seed
-    while (out.filter(s => !isWarmupRow(s)).length < p.sets) out.push({ ...plainSeed, done: false })
+    const roleAware = workRows.some(set => Object.prototype.hasOwnProperty.call(set, 'amrapRole'))
+    while (out.filter(s => !isWarmupRow(s)).length < p.sets) {
+      const next = { ...plainSeed, done: false }
+      if (roleAware) {
+        next.amrapRole = 'none'
+        delete next.amrapTarget
+      }
+      out.push(next)
+    }
   }
   // Last, because the work rows now carry their final weight: the warm-up block ramps toward
   // what you are actually about to lift, not toward what you lifted last time.

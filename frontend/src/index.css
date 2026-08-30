@@ -634,6 +634,20 @@ h4.sec{
 .setextra .chip.add{display:inline-flex;align-items:center;gap:4px;color:var(--acc)}
 .setextra .chip.add svg{width:13px;height:13px}
 .setextra .chip.add:disabled{opacity:.35}
+/* Compact, semantic row role control. The progress star is text rather than a decorative
+   outline, so the same state remains visible in high-contrast and screen-reader contexts. */
+.amrap-controls{display:flex;align-items:center;gap:6px;min-height:24px;margin:-2px 0 5px 32px}
+.amrap-role-control{
+  min-height:24px;padding:2px 8px;border:0;border-radius:0;box-shadow:none;
+  color:var(--label-2);font-size:11px;font-weight:600;letter-spacing:.01em;
+  background:transparent;
+}
+.amrap-role-control.amrap,.amrap-role-control.progression{color:var(--acc)}
+.amrap-role-control:focus-visible,.amrap-target button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+.amrap-target{display:inline-flex;align-items:center;gap:5px;color:var(--acc);font-size:11px;font-variant-numeric:tabular-nums}
+.amrap-target>span{min-width:24px;padding:2px 4px;text-align:center}
+.amrap-target button{width:24px;height:24px;border:0;border-radius:0;box-shadow:none;display:inline-flex;align-items:center;justify-content:center;background:transparent;color:inherit}
+.amrap-target svg{width:10px;height:10px}
 /* why the next target is what it is (issue #17) */
 .progline{
   display:flex;align-items:flex-start;gap:7px;margin:6px 0 2px;

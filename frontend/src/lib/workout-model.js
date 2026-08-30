@@ -159,9 +159,9 @@ function inferredMode(source) {
   return null
 }
 
-/** Resolve one row's mode: explicit row, parent target, then legacy result fields. */
+/** Resolve one row's mode: explicit row, unmistakable row fields, then parent fallback. */
 export function modeForSet(set, target = {}) {
-  return explicitMode(set) || inferredMode(target) || inferredMode(set) || 'reps'
+  return explicitMode(set) || inferredMode(set) || inferredMode(target) || 'reps'
 }
 
 /** Resolve a single mode for an entry; mixed work-row modes intentionally return null. */
@@ -177,4 +177,169 @@ export function modeForEntry(entry, fallback = null) {
   const targetMode = inferredMode(target)
   if (targetMode) return targetMode
   return fallback == null ? modeForSet(source, target) : normalizeMode(fallback)
+}
+
+export const AMRAP_ROLES = ['none', 'amrap', 'progression']
+export const AMRAP_AWARE_POLICIES = ['greyskull']
+
+const hasOwn = (value, key) => value != null && Object.prototype.hasOwnProperty.call(value, key)
+
+/** AMRAP roles belong only to repetition/timed work rows, never warm-ups or cardio. */
+export function isAmrapRoleEligibleSet(entry = {}, setIndex) {
+  const sets = Array.isArray(entry?.sets) ? entry.sets : []
+  const set = sets[setIndex]
+  if (!set || isWarmupRow(set)) return false
+  const mode = modeForSet(set, entry?.target || entry)
+  return mode === 'reps' || mode === 'time'
+}
+
+/** The active target is authoritative; the plan policy remains a compatibility fallback. */
+export function effectiveAmrapPolicyForEntry(entry = {}) {
+  const target = objectOf(entry?.target || entry)
+  return target.prog || target.progressionPolicy || entry?.plan?.policy || null
+}
+
+export function isAmrapProgressionAllowed(entry = {}) {
+  return AMRAP_AWARE_POLICIES.includes(effectiveAmrapPolicyForEntry(entry))
+}
+
+/** Resolve one row's explicit role, with an opt-in final-work-row fallback for legacy history. */
+export function amrapRoleForSet(entry = {}, setIndex, legacyAmrap = false) {
+  const sets = Array.isArray(entry?.sets) ? entry.sets : []
+  const set = sets[setIndex]
+  if (!set || !isAmrapRoleEligibleSet(entry, setIndex)) return null
+  const eligible = sets.map((row, index) => ({ row, index }))
+    .filter(item => isAmrapRoleEligibleSet(entry, item.index))
+  const explicit = eligible.some(item => hasOwn(item.row, 'amrapRole'))
+  if (explicit) return AMRAP_ROLES.includes(set.amrapRole) ? set.amrapRole : 'none'
+  return legacyAmrap && eligible.at(-1)?.index === setIndex ? 'progression' : 'none'
+}
+
+/** Canonical per-row target, separate from the result field that changes as the set is logged. */
+export function amrapTargetForSet(entry = {}, setIndex) {
+  const set = Array.isArray(entry?.sets) ? objectOf(entry.sets[setIndex]) : {}
+  const explicit = Number(set.amrapTarget)
+  if (Number.isFinite(explicit) && explicit > 0) return Math.max(1, Math.round(explicit))
+  const target = objectOf(entry?.target || entry)
+  const value = modeForSet(set, target) === 'time'
+    ? Number(target.sec ?? set.sec)
+    : Number(target.reps ?? set.r)
+  return Number.isFinite(value) && value > 0 ? Math.max(1, Math.round(value)) : 1
+}
+
+/** Canonicalize explicit roles without inventing metadata for legacy rows. */
+export function normalizeAmrapRolesForSets(input = [], target = {}) {
+  const sets = Array.isArray(input) ? input : []
+  const entry = { target: objectOf(target), sets }
+  const explicit = sets.some((set, index) => isAmrapRoleEligibleSet(entry, index) && hasOwn(set, 'amrapRole'))
+  let driverSeen = false
+  return sets.map((set, index) => {
+    const out = { ...objectOf(set) }
+    if (!isAmrapRoleEligibleSet(entry, index)) {
+      delete out.amrapRole
+      delete out.amrapTarget
+      return out
+    }
+    if (!explicit) return out
+    let role = AMRAP_ROLES.includes(out.amrapRole) ? out.amrapRole : 'none'
+    if (role === 'progression') {
+      if (driverSeen) role = 'amrap'
+      else driverSeen = true
+    }
+    out.amrapRole = role
+    if (role === 'none') delete out.amrapTarget
+    return out
+  })
+}
+
+/** Policy changes retain AMRAP logging intent while removing progression authority. */
+export function demoteProgressionRolesForPolicy(entry = {}) {
+  const sets = Array.isArray(entry?.sets) ? entry.sets : []
+  if (effectiveAmrapPolicyForEntry(entry) == null || isAmrapProgressionAllowed(entry)) {
+    return { ...entry, sets: sets.map(set => ({ ...set })) }
+  }
+  return {
+    ...entry,
+    sets: sets.map(set => set?.amrapRole === 'progression'
+      ? { ...set, amrapRole: 'amrap' }
+      : { ...set }),
+  }
+}
+
+/** Materialize every eligible row for a newly created session. */
+export function seedAmrapRoles(sets = [], target = {}, policy = null) {
+  const entry = { target: { ...objectOf(target), ...(policy ? { prog: policy } : {}) }, sets }
+  const lastEligible = sets.reduce((last, _set, index) => isAmrapRoleEligibleSet(entry, index) ? index : last, -1)
+  return sets.map((set, index) => {
+    const out = { ...set }
+    if (!isAmrapRoleEligibleSet(entry, index)) {
+      delete out.amrapRole
+      delete out.amrapTarget
+      return out
+    }
+    const role = policy === 'greyskull' && index === lastEligible ? 'progression' : 'none'
+    return role === 'none'
+      ? { ...out, amrapRole: role }
+      : { ...out, amrapRole: role, amrapTarget: amrapTargetForSet(entry, index) }
+  })
+}
+
+/** Pure three-state role cycle; promotion demotes the previous driver to ordinary AMRAP. */
+export function cycleAmrapRole(entry = {}, setIndex) {
+  const sets = Array.isArray(entry?.sets) ? entry.sets : []
+  if (!sets[setIndex] || !isAmrapRoleEligibleSet(entry, setIndex)) {
+    return { ...entry, sets: sets.map(set => ({ ...set })) }
+  }
+  const demoted = demoteProgressionRolesForPolicy(entry)
+  const legacy = isAmrapProgressionAllowed(entry)
+  const materialized = demoted.sets.map((set, index) => isAmrapRoleEligibleSet(demoted, index)
+    ? { ...set, amrapRole: amrapRoleForSet(entry, index, legacy) || 'none' }
+    : { ...set })
+  const current = materialized[setIndex].amrapRole
+  if (current === 'none') materialized[setIndex].amrapRole = 'amrap'
+  else if (current === 'amrap' && isAmrapProgressionAllowed(entry)) {
+    materialized.forEach((set, index) => {
+      if (index !== setIndex && set.amrapRole === 'progression') set.amrapRole = 'amrap'
+    })
+    materialized[setIndex].amrapRole = 'progression'
+  } else materialized[setIndex].amrapRole = 'none'
+  if (materialized[setIndex].amrapRole !== 'none' && materialized[setIndex].amrapTarget == null) {
+    materialized[setIndex].amrapTarget = amrapTargetForSet(entry, setIndex)
+  }
+  if (materialized[setIndex].amrapRole === 'none') delete materialized[setIndex].amrapTarget
+  return { ...entry, sets: materialized }
+}
+
+/** Preserve existing role ownership when a new work row is appended; the new row starts neutral. */
+export function appendSetWithAmrapRoles(entry = {}, set = {}) {
+  const existing = Array.isArray(entry?.sets) ? entry.sets : []
+  const candidate = { ...entry, sets: [...existing, set] }
+  if (!isAmrapRoleEligibleSet(candidate, existing.length)) return candidate
+  const roleAware = existing.some((row, index) => isAmrapRoleEligibleSet(entry, index) && hasOwn(row, 'amrapRole'))
+    || isAmrapProgressionAllowed(entry)
+  if (!roleAware) return candidate
+  const rows = existing.map((row, index) => isAmrapRoleEligibleSet(entry, index)
+    ? { ...row, amrapRole: amrapRoleForSet(entry, index, isAmrapProgressionAllowed(entry)) || 'none' }
+    : { ...row })
+  return { ...entry, sets: [...rows, { ...set, amrapRole: 'none' }] }
+}
+
+export function normalizeAmrapEntry(entry = {}) {
+  const normalized = {
+    ...entry,
+    sets: normalizeAmrapRolesForSets(entry?.sets, entry?.target || entry),
+  }
+  return demoteProgressionRolesForPolicy(normalized)
+}
+
+/** Normalize every persisted workout boundary while leaving targetless legacy rows untouched. */
+export function normalizeAmrapState(state = {}) {
+  const normalizeEntries = entries => Array.isArray(entries) ? entries.map(normalizeAmrapEntry) : []
+  return {
+    ...state,
+    active: state.active ? { ...state.active, entries: normalizeEntries(state.active.entries) } : state.active,
+    workouts: Array.isArray(state.workouts)
+      ? state.workouts.map(workout => ({ ...workout, entries: normalizeEntries(workout.entries) }))
+      : [],
+  }
 }
