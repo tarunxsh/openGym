@@ -1,6 +1,75 @@
 import { describe, expect, it } from 'vitest'
 import { buildPlanBundle, mergePlan, parsePlan } from './plan-share.js'
 
+// Regression for the trainer QA: a custom exercise carried in a shared plan file
+// must land in the draft flagged custom:true, exactly like one made in the app. catalogueOnly()
+// drops customs when a trainer imports a plan into a student's context — because the definition
+// never travels to the student — and it recognises them only by that flag. Merged without it, a
+// foreign custom looked like a catalogue exercise and rode into the student's plan as an id they
+// could not resolve.
+describe('mergePlan — imported custom exercises', () => {
+  const bundle = {
+    name: 'Shared',
+    routines: [{ id: 'r1', name: 'Day 1', emoji: 'figureStrength', ex: [{ id: 'foreign-1', sets: 3, reps: 8 }] }],
+    week: { 1: 'r1' },
+    customEx: [{ id: 'foreign-1', n: 'Sled push', bp: 'legs' }]
+  }
+
+  it('stamps custom:true (and the custom eq) on a merged custom', () => {
+    const s = { customEx: [], routines: [], week: {} }
+    mergePlan(s, bundle, { schedule: false })
+
+    expect(s.customEx).toHaveLength(1)
+    const c = s.customEx[0]
+    expect(c.custom).toBe(true)
+    expect(c.eq).toBe('custom')
+    expect(c.n).toBe('Sled push')
+    // the routine's exercise points at the freshly-minted id, not the file's
+    expect(s.routines[0].ex[0].id).toBe(c.id)
+  })
+
+  it('reuses an existing custom by name + body part rather than duplicating', () => {
+    const s = { customEx: [{ id: 'mine', n: 'sled push', bp: 'legs', custom: true }], routines: [], week: {} }
+    mergePlan(s, bundle, { schedule: false })
+
+    expect(s.customEx).toHaveLength(1)                 // no duplicate added
+    expect(s.routines[0].ex[0].id).toBe('mine')        // routine remapped onto the one already held
+  })
+})
+
+// A per-exercise rest (seconds) must survive export → import so a routine shared or
+// assigned with its own between-set rest arrives with that rest intact. An exercise that never
+// set one stays free of the field, so the recipient keeps inheriting their own global timer.
+// Upstream landed the same field as `restSec` (issue #10); these cover a whole two-exercise
+// routine, where the single-exercise round-trips below cover the field in isolation.
+describe('plan-share — per-exercise rest', () => {
+  const state = {
+    routines: [{ id: 'r1', name: 'Push', emoji: 'barbell', ex: [
+      { id: '0025', sets: 3, reps: 8, weight: 60, restSec: 120 },   // its own 120 s rest
+      { id: '0047', sets: 3, reps: 10, weight: 20 }                 // none → inherits the global
+    ] }],
+    customEx: [], week: { 1: 'r1' }
+  }
+
+  it('round-trips e.restSec through buildPlanBundle → parsePlan', () => {
+    const bundle = buildPlanBundle(state, 'Mine')
+    expect(bundle.routines[0].ex[0].restSec).toBe(120)
+    expect('restSec' in bundle.routines[0].ex[1]).toBe(false)       // 0/blank never written
+
+    const parsed = parsePlan(JSON.stringify(bundle))
+    expect(parsed.routines[0].ex[0].restSec).toBe(120)
+    expect('restSec' in parsed.routines[0].ex[1]).toBe(false)
+  })
+
+  it('mergePlan carries restSec onto the freshly-added routine', () => {
+    const bundle = parsePlan(JSON.stringify(buildPlanBundle(state, 'Mine')))
+    const s = { customEx: [], routines: [], week: {} }
+    mergePlan(s, bundle, { schedule: false })
+    expect(s.routines[0].ex[0].restSec).toBe(120)
+    expect('restSec' in s.routines[0].ex[1]).toBe(false)
+  })
+})
+
 // There was no test file for plan sharing at all, which is how a whole prescription field
 // went missing without anyone noticing.
 const stateWith = ex => ({

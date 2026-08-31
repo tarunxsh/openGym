@@ -663,6 +663,11 @@ function usageMap(st) {
 }
 function ExercisePicker({ onPick, close }) {
   const st = useStore(s => s.S)
+  // A student context OR a template-edit context: in both, a custom exercise minted here would be
+  // orphaned (its definition lives on the trainer's own profile, not in the scratch S being edited)
+  // and, for a template, would never travel to the student it is later applied to. So both hide the
+  // customs and the "create your own" row — the catalogue only.
+  const noCustom = useStore(s => !!(s.ctx || s.tctx))
   const usage = usageMap(st)
   const [q, setQ] = useState('')
   const [bp, setBp] = useState('')          // '' = all, '★' = chosen, else a body part
@@ -672,7 +677,11 @@ function ExercisePicker({ onPick, close }) {
   const searchRef = useRef(null)
   const bpStrip = useRef(null), eqStrip = useRef(null)
   const onSearchFocus = useSheetKeyboard(searchRef)
-  const all = allExercises(st)
+  // A plan assignment (or a template) carries routines and week, and nothing else — a custom
+  // exercise's DEFINITION never travels with it. Put one in a student's routine and they get a
+  // line pointing at an id their app cannot resolve, forever. So in a student/template context
+  // the picker is the catalogue only: no customs, and no way to mint one (see noCustom above).
+  const all = noCustom ? allExercises(st).filter(e => !e.custom) : allExercises(st)
   const profile = activeProfile(st)
   let base = all.filter(e =>
     (bp === '★' ? usage[e.id] : (!bp || e.bp === bp)) &&
@@ -709,7 +718,7 @@ function ExercisePicker({ onPick, close }) {
       {eqOpts.map(x => <button key={x} className={'chip' + (eqOn === x ? ' on' : '')} onClick={() => { setEq(x); setShown(50) }}>{t(x)}</button>)}
     </div>}
     <div className="list">
-      {bp !== '★' && <div className="item" {...tappable(() => customExSheet(null, ex => onPick(ex), q.trim()))}>
+      {bp !== '★' && !noCustom && <div className="item" {...tappable(() => customExSheet(null, ex => onPick(ex), q.trim()))}>
         <div className="thumb thumb-x"><Icon name="sparkles" /></div>
         <div className="grow"><div className="tt">{t('Create your own exercise')}</div><div className="ss">{t('name + body part, no animation')}</div></div><Icon name="plus" className="chev" />
       </div>}
@@ -1179,6 +1188,14 @@ function PlanTools({ close }) {
       <div className="dim small" style={{ margin: '7px 2px 0', lineHeight: 1.4 }}>{t('A clean one-page-per-plan printout — no exercise ever splits across a page.')}</div>
     </>}
     {!hasRoutines && <div className="dim small" style={{ margin: '12px 2px 0' }}>{t('Add an exercise to a routine first — an empty plan has nothing to share.')}</div>}
+    {/* A trainer can turn their OWN plan into a template here, not only a student's from
+        inside a context. Trainer-only, because templates are viewed and applied on /trainer, which
+        nobody else reaches — saving one anywhere else would be a dead end. */}
+    {user?.trainer && <>
+      <h4 className="sec">{t('Templates')}</h4>
+      <Button variant="tinted" icon="clipboard" onClick={() => { close(); templateSaveSheet() }} disabled={!hasRoutines}>{t('Save as template…')}</Button>
+      <div className="dim small" style={{ margin: '7px 2px 0', lineHeight: 1.4 }}>{t('Keep this plan on your own profile to apply to any student later.')}</div>
+    </>}
     <h4 className="sec">{t('Got a plan from a friend?')}</h4>
     <Button variant="ghost" icon="folder" onClick={() => fileRef.current?.click()}>{t('Import a plan file')}</Button>
     <input ref={fileRef} type="file" accept="application/json,.json" onChange={pickFile} hidden />
@@ -1220,6 +1237,298 @@ function PlanImport({ bundle, close }) {
   </>
 }
 
+/* ============================ trainer: plan tools in a student context ============================
+   The tools button on the Plan screen, while a student is open. The ordinary sheet above is
+   "share YOUR plan" — it exports under the signed-in trainer's name and imports straight into
+   the routines on screen — so a context gets its own four, every one of them about the student
+   whose plan is open.
+
+   All four write to the DRAFT and nowhere else: an applied template or an imported file lights
+   up "Assign" in the banner exactly like a hand edit does, and the student sees it only once the
+   trainer presses that. The exception is saving a template, which goes the other way — into the
+   trainer's own profile, never into the plan on screen. See the store for how that write gets
+   past a persist() that is redirected at the draft. */
+
+// A plan a trainer assigns may only use catalogue exercises. assignPlan() sends routines + week,
+// so a custom exercise's DEFINITION never travels with it, and the student is left with a line
+// pointing at an id their app cannot resolve — which is exactly why the exercise picker hides
+// customs in a context too. A file can bring customs in two ways (its own customEx block, or ids
+// that happen to match this trainer's own), and both are dropped here and counted into the same
+// total parsePlan already keeps for ids it could not resolve at all. A routine left with nothing
+// goes with them: the server refuses a routine with no exercises, so keeping it would only turn
+// into a rejected assignment later, after the trainer had stopped thinking about the import.
+function catalogueOnly(bundle) {
+  let dropped = bundle.dropped
+  const routines = bundle.routines.map(r => {
+    const ex = (r.ex || []).filter(e => EXIDX[e.id] && !EXIDX[e.id].custom)
+    dropped += (r.ex || []).length - ex.length
+    return { ...r, ex }
+  }).filter(r => r.ex.length)
+  const kept = new Set(routines.map(r => r.id))
+  const week = {}
+  Object.entries(bundle.week || {}).forEach(([d, id]) => { if (kept.has(id)) week[d] = id })
+  return {
+    ...bundle, routines, week, customEx: [], dropped,
+    routineCount: routines.length,
+    exerciseCount: routines.reduce((n, r) => n + r.ex.length, 0)
+  }
+}
+
+// A student's name inside a file name, with everything a file system might object to taken out.
+// Accents are folded rather than dropped, so "José" becomes "jose" and not "jos"; a name in a
+// script that folds to nothing at all just leaves the date to identify the file.
+const nameSlug = s => (s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+  .replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase().slice(0, 32)
+
+const routineCount = n => t(n === 1 ? '{0} routine' : '{0} routines', n)
+// A template's kind: 'routine' for a single reusable block, 'plan' for a whole week.
+// A legacy item saved before kinds existed has none, but always carries `routines` — a plan.
+const templateKind = tpl => tpl.kind || 'plan'
+// What a template says about itself in a list: how big it is, and when it was taken. A plan
+// counts its routines, a single-routine block its exercises. Every one this app writes is dated;
+// a hand-edited state file can still hand us one that isn't.
+const templateLine = tpl => (templateKind(tpl) === 'routine'
+  ? exCount((tpl.routine?.ex || []).length)
+  : routineCount((tpl.routines || []).length))
+  + (tpl.created ? ' · ' + fmtDate(isoOf(new Date(tpl.created)), true) : '')
+// The pill that tells the two kinds apart in a list, next to the name.
+const templateTag = tpl => <span className="tag" style={{ marginLeft: 6 }}>{templateKind(tpl) === 'routine' ? t('Routine') : t('Plan')}</span>
+const templateIcon = tpl => templateKind(tpl) === 'routine' ? 'dumbbell' : 'calendar'
+
+export const planCtxToolsSheet = () => ui().openSheet(close => <PlanCtxTools close={close} />)
+
+function PlanCtxTools({ close }) {
+  const st = useStore(s => s.S)
+  const ctx = useStore(s => s.ctx)
+  const fileRef = useRef(null)
+  const name = ctx ? ctx.name : ''
+  const hasRoutines = (st.routines || []).some(r => r.ex && r.ex.length)
+
+  const exportFile = async () => {
+    const json = JSON.stringify(buildPlanBundle(st, t('{0}’s plan', name)), null, 2)
+    const slug = nameSlug(name)
+    const file = 'opengym-plan-' + (slug ? slug + '-' : '') + todayISO() + '.json'
+    if (MOBILE) { try { await shareExport(json, file) } catch (e) { /* dismissed */ } close(); return }
+    const blob = new Blob([json], { type: 'application/json' })
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = file; a.click(); URL.revokeObjectURL(a.href)
+    close(); toast(t('Plan file saved'))
+  }
+
+  const pickFile = ev => {
+    const f = ev.target.files[0]; ev.target.value = ''; if (!f) return
+    const rd = new FileReader()
+    rd.onload = () => {
+      let bundle
+      try { bundle = catalogueOnly(parsePlan(rd.result)) }
+      catch (e) { toast(t('Import failed: {0}', e.message)); return }
+      if (!bundle.routineCount) { toast(t('Nothing in that file can be assigned')); return }
+      close()
+      confirmSheet({
+        title: t('Add to {0}’s plan?', name),
+        message: <>
+          {routineCount(bundle.routineCount) + ' · ' + exCount(bundle.exerciseCount)}<br />
+          {t('They are added as new routines — nothing in their plan is removed, and their week stays as it is.')}
+          {bundle.dropped > 0 && <><br />{t(bundle.dropped === 1
+            ? '{0} exercise isn’t in the catalogue and was left out.'
+            : '{0} exercises aren’t in the catalogue and were left out.', bundle.dropped)}</>}
+        </>,
+        confirmText: t('Import'),
+        onConfirm: () => {
+          update(s => mergePlan(s, bundle, { schedule: false }))
+          toast(t('Plan imported — assign it when you’re ready'))
+        }
+      })
+    }
+    rd.onerror = () => toast(t('Could not read that file'))
+    rd.readAsText(f)
+  }
+
+  return <>
+    <h3>{t('Plan tools')}</h3>
+    <div className="muted small" style={{ marginBottom: 16 }}>{t('Templates and files for {0}’s plan — nothing reaches them until you assign it.', name)}</div>
+    <Button variant="primary" icon="clipboard" onClick={() => { close(); templateSaveSheet() }} disabled={!hasRoutines}>{t('Save as template…')}</Button>
+    <div style={{ height: 10 }} />
+    <Button variant="tinted" icon="list" onClick={() => { close(); templateApplySheet() }}>{t('Apply a template…')}</Button>
+    {!hasRoutines && <div className="dim small" style={{ margin: '12px 2px 0', lineHeight: 1.4 }}>{t('Add an exercise to a routine first — an empty plan has nothing to share.')}</div>}
+    <h4 className="sec">{t('Files')}</h4>
+    <Button variant="ghost" icon="folder" onClick={() => fileRef.current?.click()}>{t('Import plan from file…')}</Button>
+    <div style={{ height: 8 }} />
+    <Button variant="ghost" icon="upload" onClick={exportFile} disabled={!hasRoutines}>{t('Export {0}’s plan…', name)}</Button>
+    <input ref={fileRef} type="file" accept="application/json,.json" onChange={pickFile} hidden />
+  </>
+}
+
+export const templateSaveSheet = () => ui().openSheet(close => <TemplateSave close={close} />)
+
+function TemplateSave({ close }) {
+  const ctx = useStore(s => s.ctx)
+  const st = useStore(s => s.S)
+  const saveTemplate = useStore(s => s.saveTemplate)
+  const saveRoutineTemplate = useStore(s => s.saveRoutineTemplate)
+  const studentName = ctx ? ctx.name : ''
+  const routines = (st.routines || []).filter(r => (r.ex || []).length)
+  // What the trainer is saving: null while choosing, then either the whole week or one routine.
+  // choice = { kind:'plan' } | { kind:'routine', id, rname }
+  const [choice, setChoice] = useState(null)
+  const [n, setN] = useState('')
+
+  // Prefill the name from the choice: the student's name for a plan (the one thing that tells two
+  // plans apart before they're opened — a suggestion, not a label), the routine's own name for a
+  // block. Both are suggestions the trainer overwrites with what makes it findable next time.
+  const choose = c => {
+    setChoice(c)
+    setN(c.kind === 'plan' ? (studentName ? t('{0}’s plan', studentName) : '') : c.rname)
+  }
+  const save = () => {
+    const name = n.trim()
+    if (!name) { toast(t('Give it a name')); return }
+    const tpl = choice.kind === 'plan' ? saveTemplate(name) : saveRoutineTemplate(choice.id, name)
+    if (!tpl) { toast(choice.kind === 'plan' ? t('Add at least one routine with exercises first') : t('Add an exercise to this routine first')); return }
+    close()
+    toast(choice.kind === 'plan' ? t('Saved as a template') : t('Routine saved as a template'))
+  }
+
+  // Step two: name it and save.
+  if (choice) return <>
+    <h3>{t('Save as template')}</h3>
+    <div className="muted small" style={{ marginBottom: 12 }}>{choice.kind === 'plan'
+      ? t('The routines and the week are copied to your own profile, where you can apply them to any student later.')
+      : t('This routine is copied to your own profile, where you can add it to any student later.')}</div>
+    <input className="input" placeholder={t('Template name')} value={n} maxLength={60} autoFocus onChange={e => setN(e.target.value)} />
+    <div style={{ height: 14 }} />
+    <Button variant="primary" onClick={save}>{t('Save')}</Button>
+    <div style={{ height: 8 }} />
+    <Button variant="ghost" className="dim" onClick={() => setChoice(null)}>{t('Back')}</Button>
+  </>
+
+  // Step one: pick WHAT to save — the whole week, or a single routine as a reusable block.
+  return <>
+    <h3>{t('Save as template')}</h3>
+    <div className="muted small" style={{ marginBottom: 12 }}>{t('Save the whole week as a plan, or a single routine as a reusable block.')}</div>
+    <div className="list">
+      <div className="item" onClick={() => choose({ kind: 'plan' })}>
+        <span className="lrow-i"><Icon name="calendar" /></span>
+        <div className="grow"><div className="tt">{t('Whole week plan')}</div><div className="ss">{routineCount(routines.length)}</div></div>
+        <Icon name="chevronRight" className="chev" />
+      </div>
+      {routines.map(r => <div key={r.id} className="item" onClick={() => choose({ kind: 'routine', id: r.id, rname: r.name })}>
+        <span className="lrow-i"><Icon name={glyphOf(r.emoji)} /></span>
+        <div className="grow"><div className="tt">{t('Save “{0}” as a routine', r.name)}</div><div className="ss">{exCount(r.ex.length)}</div></div>
+        <Icon name="chevronRight" className="chev" />
+      </div>)}
+    </div>
+  </>
+}
+
+export const templateApplySheet = () => ui().openSheet(close => <TemplateApply close={close} />)
+
+function TemplateApply({ close }) {
+  const ctx = useStore(s => s.ctx)
+  const applyTemplate = useStore(s => s.applyTemplate)
+  // Read once as the sheet opens: in a context the trainer's own profile is the copy sitting in
+  // localStorage, which is not the S this component would re-render from anyway.
+  const [list] = useState(() => useStore.getState().ownTemplates())
+  const pick = tpl => {
+    close()
+    // A routine is additive — it drops a new block into the plan next to what is there, so there
+    // is nothing to confirm. The trainer places it on a day from the week, which is on screen.
+    if (templateKind(tpl) === 'routine') {
+      const res = applyTemplate(tpl.id)
+      if (res) toast(t('“{0}” added — assign it to a day', tpl.routine?.name || tpl.name))
+      return
+    }
+    // A plan replaces everything — confirm before it throws away the plan currently on screen.
+    confirmSheet({
+      title: t('Apply “{0}”?', tpl.name),
+      message: t('This replaces {0}’s current plan.', ctx ? ctx.name : ''),
+      confirmText: t('Apply'),
+      onConfirm: () => { if (applyTemplate(tpl.id)) toast(t('Template applied — assign it when you’re ready')) }
+    })
+  }
+  return <>
+    <h3>{t('Apply a template')}</h3>
+    {list.length ? <div className="list">
+      {list.map(tpl => <div key={tpl.id} className="item" onClick={() => pick(tpl)}>
+        <span className="lrow-i"><Icon name={templateIcon(tpl)} /></span>
+        <div className="grow"><div className="tt">{tpl.name}{templateTag(tpl)}</div><div className="ss">{templateLine(tpl)}</div></div>
+        <Icon name="chevronRight" className="chev" />
+      </div>)}
+    </div> : <div className="empty"><div className="ico"><Icon name="clipboard" /></div>
+      {t('No templates yet.')}<br />{t('Open a student, then save their plan as a template from the Plan screen.')}</div>}
+  </>
+}
+
+// The name prompt shown by the build banner (TemplateBanner) once the trainer is happy with a
+// scratch routine/plan and taps Save. Kept here with the other sheets; the banner passes what to
+// prefill (the routine's own name, or "My plan") and what to do with the trimmed name.
+function TemplateNameSheet({ prefill, onSave, close }) {
+  const [n, setN] = useState(prefill || '')
+  const save = () => {
+    const name = n.trim()
+    if (!name) { toast(t('Give it a name')); return }
+    close()
+    onSave(name)
+  }
+  return <>
+    <h3>{t('Name this template')}</h3>
+    <div className="muted small" style={{ marginBottom: 12 }}>{t('Saved to your own library — apply it to any student later.')}</div>
+    <input className="input" placeholder={t('Template name')} value={n} maxLength={60} autoFocus onChange={e => setN(e.target.value)} />
+    <div style={{ height: 14 }} />
+    <Button variant="primary" onClick={save}>{t('Save')}</Button>
+  </>
+}
+export const templateNameSheet = (prefill, onSave) => ui().openSheet(close => <TemplateNameSheet prefill={prefill} onSave={onSave} close={close} />)
+
+// The library itself, on /trainer: where a trainer BUILDS templates from scratch, edits
+// them, and throws them away. All three happen outside a student context on purpose — there the
+// trainer's own profile IS the state on screen. Building/editing opens a template-edit context
+// (enterTemplateEdit) and hands the trainer the real Plan / RoutineEdit editors over a scratch,
+// with the TemplateBanner as the save/cancel surface.
+export const planTemplatesSheet = () => ui().openSheet(close => <PlanTemplates close={close} />)
+
+function PlanTemplates({ close }) {
+  const list = useStore(s => s.S.ptTemplates) || []
+  const deleteTemplate = useStore(s => s.deleteTemplate)
+  const del = tpl => confirmSheet({
+    title: t('Delete “{0}”?', tpl.name),
+    message: t('The template is removed from your profile. Plans you already assigned are not affected.'),
+    confirmText: t('Delete'), danger: true,
+    onConfirm: () => { deleteTemplate(tpl.id); toast(t('Template deleted')) }
+  })
+  // Open the real editors over a fresh or existing template. A routine kind renders RoutineEdit
+  // directly off the router (App.jsx, tctx.kind branch) — it needs no nav, and navigating here is
+  // exactly what raced the tctx catch-all and dumped the trainer on /plan. A plan kind
+  // still uses the routed Plan editor, so it lands on /plan.
+  const edit = (kind, id) => {
+    close()
+    useStore.getState().enterTemplateEdit({ kind, id })
+    if (kind === 'plan') nav('/plan')
+  }
+  return <>
+    <h3>{t('Plan templates')}</h3>
+    <div className="muted small" style={{ marginBottom: 12 }}>{t('Build routines and plans from scratch to reuse with any student.')}</div>
+    <div className="row" style={{ gap: 8 }}>
+      <Button variant="primary" icon="dumbbell" style={{ flex: 1 }} onClick={() => edit('routine', null)}>{t('New routine')}</Button>
+      <Button variant="tinted" icon="calendar" style={{ flex: 1 }} onClick={() => edit('plan', null)}>{t('New plan')}</Button>
+    </div>
+    <div style={{ height: 14 }} />
+    {list.length ? <>
+      <div className="muted small" style={{ marginBottom: 12 }}>{t('Tap one to edit, or apply it from a student’s Plan screen.')}</div>
+      <div className="list">
+        {list.map(tpl => <div key={tpl.id} className="item" onClick={() => edit(templateKind(tpl), tpl.id)}>
+          <span className="lrow-i"><Icon name={templateIcon(tpl)} /></span>
+          <div className="grow"><div className="tt">{tpl.name}{templateTag(tpl)}</div><div className="ss">{templateLine(tpl)}</div></div>
+          {/* Same treatment as unlinking a student: destructive, so it gets its own 44×44 target
+              with a margin around it rather than sharing the row. */}
+          <button className="iconbtn" style={{ width: 44, height: 44, borderRadius: 12, fontSize: 15, color: 'var(--red)', margin: '0 2px 0 6px' }}
+            onClick={e => { e.stopPropagation(); del(tpl) }} aria-label={t('Delete')}><Icon name="trash" /></button>
+        </div>)}
+      </div>
+    </> : <div className="empty"><div className="ico"><Icon name="clipboard" /></div>
+      {t('No templates yet.')}<br />{t('Create a routine or plan above to start your library.')}</div>}
+  </>
+}
+
 /* ============================ day override / assign ============================ */
 function DayOverride({ iso, close }) {
   const st = useStore(s => s.S)
@@ -1249,7 +1558,28 @@ export const dayOverrideSheet = iso => ui().openSheet(close => <DayOverride iso=
 
 function DayAssign({ day, close }) {
   const st = useStore(s => s.S)
+  const ctx = useStore(s => s.ctx)
+  const applyTemplate = useStore(s => s.applyTemplate)
+  // The trainer's own ROUTINE templates, so a whole library block can be dropped onto this
+  // day in one tap instead of "apply a template, then come back and assign it". Offered only inside
+  // a student context: applyTemplate writes the student's draft (it returns false with no ctx), and
+  // there is a student to assign to. Read once as the sheet opens — in a context ownTemplates()
+  // reads the trainer's profile from localStorage, not the student S this component renders from.
+  const [routineTpls] = useState(() => ctx
+    ? useStore.getState().ownTemplates().filter(tpl => templateKind(tpl) === 'routine')
+    : [])
   const set = v => { update(s => { if (v) s.week[day] = v; else delete s.week[day] }); close() }
+  // Add + assign in one step: applyTemplate drops the routine into the plan as a new routine with a
+  // fresh id (additive — nothing else changes), then week[day] points at it. Additive, so no confirm;
+  // the banner's Assign still gates whether any of it reaches the student.
+  const addTemplate = tpl => {
+    const res = applyTemplate(tpl.id)
+    if (res?.routineId) {
+      update(s => { s.week[day] = res.routineId })
+      toast(t('“{0}” added to {1}', tpl.routine?.name || tpl.name, t(DAYN[day])))
+    }
+    close()
+  }
   return <>
     <h3>{t(DAYN[day])}</h3>
     <div className="list">
@@ -1259,6 +1589,15 @@ function DayAssign({ day, close }) {
         <div className="grow"><div className="tt">{r.name}</div><div className="ss">{exCount(r.ex.length)}</div></div>
         {st.week[day] === r.id && <Icon name="check" className="accent" />}</div>)}
     </div>
+    {routineTpls.length > 0 && <>
+      <h4 className="sec">{t('From my templates')}</h4>
+      <div className="list">
+        {routineTpls.map(tpl => <div key={tpl.id} className="item" onClick={() => addTemplate(tpl)}>
+          <span className="lrow-i"><Icon name={templateIcon(tpl)} /></span>
+          <div className="grow"><div className="tt">{tpl.name}</div><div className="ss">{templateLine(tpl)}</div></div>
+          <Icon name="plus" className="chev" /></div>)}
+      </div>
+    </>}
   </>
 }
 export const dayAssignSheet = day => ui().openSheet(close => <DayAssign day={day} close={close} />)
@@ -1269,6 +1608,7 @@ function WorkoutDetail({ w, close }) {
   const onNoteFocus = useSheetKeyboard(noteRef)
   const st = useStore(s => s.S)
   const update = useStore(s => s.update)
+  const ctx = useStore(s => s.ctx)
   // The session note is editable here rather than only at the finish sheet: what you want to
   // record about a session is often clearer once you have looked at what you actually did.
   const [note, setNote] = useState(w.note || '')
@@ -1286,6 +1626,10 @@ function WorkoutDetail({ w, close }) {
   latest.current = note
   const initial = useRef(w.note || '')
   useEffect(() => () => {
+    // In a student context the editor below is not rendered at all, so there is nothing to
+    // flush — and a write here would touch the trainer's in-memory copy of someone else's
+    // history, which assignPlan() never sends. Never write a note the trainer cannot see.
+    if (ctx) return
     const text = latest.current.trim().slice(0, NOTE_MAX)
     if (text === initial.current) return
     update(s => {
@@ -1308,12 +1652,20 @@ function WorkoutDetail({ w, close }) {
           </div>}</div>
       </div>
     })}
-    <div className="small muted" style={{ margin: '4px 0 6px' }}>{t('Session note')}</div>
-    <textarea ref={noteRef} className="input" rows={2} maxLength={NOTE_MAX} value={note}
-      placeholder={t('How the session went as a whole.')}
-      onFocus={onNoteFocus} onChange={e => setNote(e.target.value)} onBlur={saveNote} />
-    <div style={{ height: 14 }} />
-    <Button variant="danger" onClick={() => confirmSheet({ title: t('Delete workout?'), message: t('This removes it from your history for good.'), confirmText: t('Delete'), danger: true, onConfirm: () => { update(s => { s.workouts = s.workouts.filter(x => x.id !== w.id) }); close(); toast(t('Workout deleted')) } })}>{t('Delete workout')}</Button>
+    {/* Both the session-note editor and Delete are hidden in a student context. A trainer reads
+        this sheet from the student's History and Stats, where the workout on screen is the
+        student's — editing its note or deleting it would only touch the draft in the trainer's
+        memory, which assignPlan() never sends: the student's history is unchanged while the
+        trainer is told otherwise. The only writes a trainer is allowed to make are routines
+        and week. */}
+    {!ctx && <>
+      <div className="small muted" style={{ margin: '4px 0 6px' }}>{t('Session note')}</div>
+      <textarea ref={noteRef} className="input" rows={2} maxLength={NOTE_MAX} value={note}
+        placeholder={t('How the session went as a whole.')}
+        onFocus={onNoteFocus} onChange={e => setNote(e.target.value)} onBlur={saveNote} />
+      <div style={{ height: 14 }} />
+      <Button variant="danger" onClick={() => confirmSheet({ title: t('Delete workout?'), message: t('This removes it from your history for good.'), confirmText: t('Delete'), danger: true, onConfirm: () => { update(s => { s.workouts = s.workouts.filter(x => x.id !== w.id) }); close(); toast(t('Workout deleted')) } })}>{t('Delete workout')}</Button>
+    </>}
   </>
 }
 export const workoutDetailSheet = w => ui().openSheet(close => <WorkoutDetail w={w} close={close} />)

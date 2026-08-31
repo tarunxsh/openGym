@@ -27,11 +27,11 @@ describe('Brazilian Portuguese locale', () => {
       .sort(byCodeUnit)
     const fingerprint = createHash('sha256').update(JSON.stringify(inherited)).digest('hex')
 
-    expect(Object.keys(PT_BR_OVERRIDES)).toHaveLength(338)
-    expect(inherited).toHaveLength(454)
+    expect(Object.keys(PT_BR_OVERRIDES)).toHaveLength(469)
+    expect(inherited).toHaveLength(453)
     // If this fails, review the changed keys and wording before accepting a new hash. From
     // frontend/: node scripts/pt-br-inheritance-fingerprint.mjs --list
-    expect(fingerprint, 'pt-PT inheritance changed; review the inherited pt-BR wording').toBe('549332a72036a9fda6e3c3b129ea57ae9863a6e87099135bc3ae638d2bd31a58')
+    expect(fingerprint, 'pt-PT inheritance changed; review the inherited pt-BR wording').toBe('d25273c3d3b5bf5bb22585c1d983e4da24abb1178f2c0da20f19ed3bb1a06441')
   })
 
   test('does not leak European Portuguese UI terms', () => {

@@ -19,11 +19,15 @@ export default function Settings() {
   const nav = useNavigate()
   const S = useStore(s => s.S)
   const user = useStore(s => s.user)
-  const { update, replaceState, setUser, pullState, pushState, signOut, signOutAll, resetDemo, disconnectServer } = useStore()
+  const config = useStore(s => s.config)
+  const { update, replaceState, setUser, pullState, pushState, signOut, signOutAll, resetDemo, loadConfig, disconnectServer } = useStore()
   const toast = useUI(s => s.toast)
   const fileRef = useRef(null)
   const importRef = useRef(null)
   const wakeOK = wakeLockSupported()
+  // Cached on the store after boot, so this is normally a no-op — it only matters when Settings
+  // is the first screen a reload lands on. TRAINER_DISABLED is read off it below.
+  useEffect(() => { loadConfig() }, [])
 
   const doExport = async () => {
     const json = JSON.stringify(S, null, 2)
@@ -109,6 +113,12 @@ export default function Settings() {
       )}
     </Section>
     {!user && !DEMO && !MOBILE && <p className="sect-f" style={{ marginTop: -18, marginBottom: 22 }}>{t('Guest mode — data lives only in this browser.')}</p>}
+
+    {/* ---------- personal trainer ----------
+        Needs a profile on both sides (a guest has nothing to link), and an instance can take
+        the whole feature away with TRAINER_DISABLED — in which case not a row of it renders. */}
+    {user && !DEMO && !MOBILE && config && !config.trainer_disabled &&
+      <TrainerSection user={user} setUser={setUser} S={S} update={update} toast={toast} nav={nav} />}
 
     {/* ---------- general ---------- */}
     <Section title={t('General')} footer={t('Note: switching units only changes the label — logged numbers are not converted.')}>
@@ -275,6 +285,100 @@ function effortHelpSheet() {
     </div>
     <div style={{ height: 8 }} />
   </>)
+}
+
+/* ============================ personal trainer ============================
+   Both halves of the feature live in one section because one person is often both: the role is
+   self-service (it opens nothing by itself — only an accepted link does), and being linked to a
+   trainer is independent of it. The student half is the sensitive one, so it is written as two
+   explicit consents: typing a code IS the link, and body weight is shared only while its own
+   switch is on. Unlinking is available from here at any moment, with no trainer involved. */
+
+// The server answers a rejected code with a sentence, but only in English — the four cases are
+// well-defined, so they are re-said here in the UI language and the raw message is the fallback.
+const linkError = e =>
+  e.status === 404 ? t('That code is not valid — check it, or ask your trainer for a new one.')
+    : e.status === 410 ? t('That code has expired — ask your trainer for a new one.')
+      : e.status === 409 ? t('You already have a trainer — unlink from them first.')
+        : e.status === 400 ? t('You cannot be your own trainer.')
+          : (e.message || t('Could not link — try again.'))
+
+function TrainerSection({ user, setUser, S, update, toast, nav }) {
+  // undefined while the request is in flight, null for "no trainer" — the two must not share a
+  // value, or the "I have a code" row flashes in front of somebody who already has a trainer.
+  const [link, setLink] = useState(undefined)
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { api('/api/link').then(r => setLink(r.trainer || null)).catch(() => setLink(null)) }, [])
+
+  const toggleTrainer = async on => {
+    setBusy(true)
+    try {
+      const r = await api('/api/trainer/enable', { method: 'POST', body: JSON.stringify({ on }) })
+      setUser({ ...user, trainer: !!r.trainer })
+      toast(on ? t('Personal trainer mode on') : t('Personal trainer mode off'))
+    } catch (e) { toast(e.message || t('Could not change personal trainer mode')) }
+    setBusy(false)
+  }
+
+  const unlink = () => confirmSheet({
+    title: t('Unlink from {0}?', link.name),
+    message: t('They stop seeing your training and can no longer assign you a plan. Everything already on your profile stays yours.'),
+    confirmText: t('Unlink'), danger: true,
+    onConfirm: () => api('/api/link', { method: 'DELETE', body: '{}' })
+      .then(() => { const name = link.name; setLink(null); toast(t('Unlinked from {0}', name)) })
+      .catch(e => toast(e.message || t('Could not unlink — try again.'))),
+  })
+
+  const enterCode = () => useUI.getState().openSheet(close =>
+    <LinkCodeSheet close={close} onLinked={tr => { setLink(tr); toast(t('Linked with {0}', tr.name)) }} />)
+
+  return <Section title={t('Personal trainer')}
+    footer={link ? t('Your trainer sees your workouts and the plan they assigned you — nothing else.') : undefined}>
+    <Row icon="figureStrength" iconTint="var(--acc)" title={t('Personal trainer mode')}
+      subtitle={t('Invite students and write their plan.')}>
+      <Switch checked={!!user.trainer} disabled={busy} onChange={toggleTrainer} />
+    </Row>
+    {user.trainer && <Row icon="person" iconTint="var(--blue)" title={t('My students')} accessory="chevron" onClick={() => nav('/trainer')} />}
+    {link ? <>
+      <Row icon="link" iconTint="var(--teal)" title={t('Your trainer')} value={link.name} />
+      <Row icon="scale" iconTint="var(--purple)" title={t('Share my body weight')}
+        subtitle={t('Off by default — your weigh-ins stay private until you turn this on.')}>
+        <Switch checked={!!S.shareBodyweight} onChange={v => update(s => { s.shareBodyweight = v })} />
+      </Row>
+      <Row icon="signOut" iconTint="var(--red)" title={t('Unlink from your trainer')} danger onClick={unlink} />
+    </> : link === null
+      ? <Row icon="key" iconTint="var(--orange)" title={t('I have a trainer code')} accessory="chevron" onClick={enterCode} />
+      : null}
+  </Section>
+}
+
+function LinkCodeSheet({ close, onLinked }) {
+  const [code, setCode] = useState('')
+  const [busy, setBusy] = useState(false)
+  // The toast fires above the sheet and is gone in a couple of seconds, while the thing it is
+  // about — a mistyped code — is still on screen waiting to be corrected. The message belongs
+  // under the field, next to what has to change; the toast stays as the thing that catches the
+  // eye. Cleared on the next keystroke, because by then it is about a code that no longer exists.
+  const [err, setErr] = useState('')
+  const toast = useUI(s => s.toast)
+  const go = async () => {
+    const c = code.trim().toUpperCase()
+    if (!c) { const m = t('Enter the code your trainer gave you'); setErr(m); toast(m); return }
+    setBusy(true); setErr('')
+    try { const r = await api('/api/link/accept', { method: 'POST', body: JSON.stringify({ code: c }) }); close(); onLinked(r.trainer) }
+    catch (e) { const m = linkError(e); setErr(m); toast(m); setBusy(false) }
+  }
+  return <>
+    <h3>{t('I have a trainer code')}</h3>
+    <div className="muted small" style={{ marginBottom: 14 }}>{t('Your trainer generates it in their students list. Entering it is what links your profiles.')}</div>
+    <TextField placeholder={t('Trainer code')} maxLength={40} value={code}
+      autoCapitalize="characters" autoCorrect="off" spellCheck={false}
+      onChange={e => { setCode(e.target.value.toUpperCase()); setErr('') }}
+      style={{ letterSpacing: '.12em', fontWeight: 600, textAlign: 'center' }} />
+    {err && <div className="small" role="alert" style={{ color: 'var(--red)', margin: '8px 2px 0', lineHeight: 1.4 }}>{err}</div>}
+    <div style={{ height: 12 }} />
+    <Button variant="primary" disabled={busy} onClick={go}>{t('Link')}</Button>
+  </>
 }
 
 function NotificationsCard({ S, update, toast }) {

@@ -11,6 +11,8 @@ import { useWakeLock } from './lib/wakelock.js'
 import { startFlow } from './sheets.jsx'
 import Icon from './components/Icon.jsx'
 import TabBar from './components/TabBar.jsx'
+import CtxBanner from './components/CtxBanner.jsx'
+import TemplateBanner from './components/TemplateBanner.jsx'
 import ErrorBoundary from './components/ErrorBoundary.jsx'
 import Modals from './components/Modals.jsx'
 import Toast from './components/Toast.jsx'
@@ -27,6 +29,7 @@ import History from './views/History.jsx'
 import Library from './views/Library.jsx'
 import Settings from './views/Settings.jsx'
 import Admin from './views/Admin.jsx'
+import Trainer from './views/Trainer.jsx'
 
 // last known scrollY per route, so back-navigation can put the page where it was
 const scrollPositions = new Map()
@@ -46,11 +49,21 @@ function applyPrefs(theme, accent) {
   if (meta) meta.content = de.dataset.theme === 'light' ? '#f2f2f7' : '#000000'
 }
 
+// Shown while boot() is still deciding who this is — as the whole screen before there is anyone
+// to show, and in place of a role-gated route that must not answer before then (see below).
+const Splash = () => (
+  <div style={{ paddingTop: '44vh', display: 'flex', justifyContent: 'center', fontSize: 34, color: 'var(--label-3)' }}>
+    <Icon name="dumbbell" />
+  </div>
+)
+
 function Shell() {
   const navigate = useNavigate()
   const loc = useLocation()
   const navType = useNavigationType()
   const { S, user, ready } = useStore()
+  const ctx = useStore(s => s.ctx)
+  const tctx = useStore(s => s.tctx)
   const isGuest = useStore(s => s.isGuest())
   const needsMobileOnboarding = useStore(s => s.needsMobileOnboarding)
   const langV = useLang()   // re-renders the whole shell when the language (pack) changes
@@ -93,21 +106,57 @@ function Shell() {
   useWakeLock(!!S.active && S.keepAwake !== false)
 
   const authed = user || isGuest
-  if (!ready && !authed) return (
-    <div id="app">
-      <div style={{ paddingTop: '44vh', display: 'flex', justifyContent: 'center', fontSize: 34, color: 'var(--label-3)' }}>
-        <Icon name="dumbbell" />
-      </div>
-    </div>
-  )
+  if (!ready && !authed) return <div id="app"><Splash /></div>
+
+  // The two role-gated routes wait for `ready` instead of deciding on the `user` that boot()
+  // has not confirmed yet. Until /api/me answers, that user is whatever localStorage held —
+  // which on the first load after the role was granted somewhere else is a user without the
+  // flag, so a deep link to /trainer (or /admin) bounced to /home a beat before the answer
+  // arrived, and the address bar was already rewritten by the time it did. `ready` is set on
+  // every path out of boot(), the failing ones included, so this cannot hang.
+  const gated = (allowed, el) => !ready ? <Splash /> : allowed ? el : <Navigate to="/home" replace />
 
   return (
     <>
       {/* keyed on the route: a view that throws is contained, and switching tabs
           re-mounts the boundary, so the tab bar is always a way out */}
       <div id="app" className="vfade" key={loc.pathname}>
+        {/* outside the boundary on purpose: if the view below throws, "Leave"/"Cancel" is still
+            there. Only one is ever visible — ctx and tctx are mutually exclusive. */}
+        <CtxBanner />
+        <TemplateBanner />
         <ErrorBoundary>
-          {!authed ? <Login /> : needsMobileOnboarding ? <MobileOnboarding /> : (
+          {!authed ? <Login /> : needsMobileOnboarding ? <MobileOnboarding /> : ctx ? (
+            /* Student context: only the screens a trainer is allowed to operate on someone
+               else's data exist. Home, Workout, Settings and the exercise library all read or
+               write the profile on this device, so they are not routes here at all — the tab
+               bar hides them, and this makes the system back button and a typed URL agree. */
+            <Routes>
+              <Route path="/plan" element={<Plan />} />
+              <Route path="/plan/r/:id" element={<RoutineEdit />} />
+              <Route path="/stats" element={<Stats />} />
+              <Route path="/history" element={<History />} />
+              <Route path="*" element={<Navigate to="/plan" replace />} />
+            </Routes>
+          ) : tctx ? (
+            /* Template-edit context: the trainer builds a library template over a scratch
+               using the real Plan / RoutineEdit editors. The TabBar is hidden, so the TemplateBanner
+               is the only way in or out.
+               A routine-kind template renders RoutineEdit DIRECTLY, off the router: it has no route,
+               so there is no catch-all to race the enter (which used to steal /trainer → /plan) and
+               no /plan/r/:id to fall through to on exit. It reads the scratch routine id from tctx.
+               A plan-kind template keeps the routed Plan / RoutineEdit editors — the trainer edits
+               the plan's routines through /plan/r/:id, and a typed URL or back falls to /plan. */
+            tctx.kind === 'routine' ? (
+              <RoutineEdit templateRoutineId={tctx.routineId} />
+            ) : (
+              <Routes>
+                <Route path="/plan" element={<Plan />} />
+                <Route path="/plan/r/:id" element={<RoutineEdit />} />
+                <Route path="*" element={<Navigate to="/plan" replace />} />
+              </Routes>
+            )
+          ) : (
             <Routes>
               <Route path="/home" element={<Home />} />
               <Route path="/plan" element={<Plan />} />
@@ -117,7 +166,8 @@ function Shell() {
               <Route path="/history" element={<History />} />
               <Route path="/library" element={<Library />} />
               <Route path="/settings" element={<Settings />} />
-              <Route path="/admin" element={user?.admin ? <Admin /> : <Navigate to="/home" replace />} />
+              <Route path="/admin" element={gated(user?.admin, <Admin />)} />
+              <Route path="/trainer" element={gated(user?.trainer, <Trainer />)} />
               <Route path="*" element={<Navigate to="/home" replace />} />
             </Routes>
           )}

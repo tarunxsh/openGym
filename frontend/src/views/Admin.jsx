@@ -23,8 +23,30 @@ const rel = ts => {
   return Math.floor(s / 86400) + 'd ago'
 }
 const dur = ms => { const m = Math.max(0, Math.floor(ms / 60000)); return m < 60 ? m + 'm' : Math.floor(m / 60) + 'h' + (m % 60) + 'm' }
+// Two forms picked by the count — the same shape the translated screens use for plurals
+// (see the sub-header of views/Trainer.jsx), minus the t() this English-only screen has no
+// use for. The count comes from the links, so it survives a trainer switching the role off.
+const nStudents = n => n === 1 ? '1 student' : n + ' students'
+// Row subtitle. The student count is appended to both branches rather than only the idle one:
+// who a person coaches doesn't stop being true while they're mid-workout, and a line that
+// rearranges itself under a poll is a line nobody trusts.
+const rowSub = u => {
+  const base = u.live ? 'training now · ' + u.live.name
+    : u.workouts + ' workouts' + (u.lastWorkout ? ' · last ' + fmtDate(u.lastWorkout) : '') + ' · synced ' + rel(u.lastSync)
+  return u.students ? base + ' · ' + nStudents(u.students) : base
+}
 
-function UserDetail({ id, onChanged, close }) {
+// One row in the sheet that opens another user's sheet. Closing first rather than stacking:
+// the drill-down is a walk between people (trainer → student → their trainer), and a pile of
+// sheets to dismiss one by one is the wrong shape for it.
+function LinkRow({ name, label, onOpen }) {
+  return <div className="item" style={{ minHeight: 48, marginBottom: 8 }} onClick={onOpen}>
+    <div className="grow"><div className="tt capitalize">{label ? label + ' ' + name : name}</div></div>
+    <Icon name="chevronRight" className="chev" />
+  </div>
+}
+
+function UserDetail({ id, onChanged, close, openUser }) {
   const [d, setD] = useState(null)
   const toast = useUI(s => s.toast)
   useEffect(() => { api('/api/admin/user?id=' + encodeURIComponent(id)).then(setD).catch(e => toast(e.message)) }, [id])
@@ -39,6 +61,10 @@ function UserDetail({ id, onChanged, close }) {
     <h3 className="capitalize">{u.name}</h3>
     <div className="row" style={{ gap: 6, flexWrap: 'wrap', margin: '8px 0 12px' }}>
       {u.admin && <span className="tag acc">admin</span>}
+      {/* Its own colour, not the accent: admin is a power over this dashboard, trainer is a
+          role inside the app, and two pills that look the same would read as two of the same
+          thing. Indigo is the system palette's, so it follows light/dark like everything else. */}
+      {u.trainer && <span className="tag" style={{ color: 'var(--indigo)' }}>trainer</span>}
       {u.disabled && <span className="tag" style={{ color: 'var(--red)' }}>disabled</span>}
       {u.invitedBy && <span className="tag">invite {u.invitedBy}</span>}
       <span className="tag">joined {u.created ? fmtDate(u.created.slice(0, 10)) : '—'}</span>
@@ -53,6 +79,21 @@ function UserDetail({ id, onChanged, close }) {
       onClick={() => u.disabled ? setDisabled(false)
         : confirmSheet({ title: 'Disable ' + u.name + '?', message: 'They are signed out everywhere and can no longer sync or log in until re-enabled.', confirmText: 'Disable', danger: true, onConfirm: () => setDisabled(true) })}>
       {u.disabled ? 'Enable account' : 'Disable account'}</button>}
+    {/* Both ends of the trainer relationship, below the tiles and the account action so a long
+        student list can never push the disable button off the first screenful. The sheet already
+        scrolls (max-height 90vh, overflow-y auto), and the list is deliberately uncapped: unlike
+        the workout history below it, this is who is attached to the account, and "and 3 more"
+        would be the one thing an operator opened it to find out. */}
+    {d.trainerOf && <div style={{ marginTop: 14 }}>
+      {/* One fact, so it carries its own label instead of a section heading over a single row. */}
+      <LinkRow name={d.trainerOf.name} label="Trainer:" onOpen={() => { close(); openUser(d.trainerOf.id) }} />
+    </div>}
+    {d.students && <>
+      <h4 className="sec">Students</h4>
+      {d.students.length
+        ? d.students.map(s => <LinkRow key={s.id} name={s.name} onOpen={() => { close(); openUser(s.id) }} />)
+        : <div className="empty small">No students yet.</div>}
+    </>}
     <h4 className="sec">Workout history</h4>
     {d.workouts.length ? <div className="list" style={{ gap: 0 }}>
       {d.workouts.slice(0, 60).map(w => <div key={w.id} className="row between" style={{ padding: '9px 2px', borderBottom: '1px solid var(--sep)' }}>
@@ -163,7 +204,9 @@ export default function Admin() {
   useEffect(() => { if (!user?.admin) return; loadUsers(); loadInvites(); const iv = setInterval(loadUsers, 15000); return () => clearInterval(iv) }, [])
   if (!user?.admin) return null
 
-  const openUser = id => openSheet(close => <UserDetail id={id} onChanged={loadUsers} close={close} />)
+  // Passed into the sheet so a student (or a trainer) row inside it can open that person's own
+  // sheet — the self-reference is resolved by the time any of those rows is tapped.
+  const openUser = id => openSheet(close => <UserDetail id={id} onChanged={loadUsers} close={close} openUser={openUser} />)
   const liveUsers = (users || []).filter(u => u.live)
   const activeCount = (users || []).filter(u => u.lastSync && Date.now() - u.lastSync < 7 * 86400000).length
   const disabledCount = (users || []).filter(u => u.disabled).length
@@ -197,8 +240,8 @@ export default function Admin() {
     <h4 className="sec">Users</h4>
     <div className="list">
       {(users || []).map(u => <div key={u.id} className="item" onClick={() => openUser(u.id)} style={u.disabled ? { opacity: .55 } : null}>
-        <div className="grow"><div className="tt">{u.live && <Icon name="dot" style={{ fontSize: 9, color: 'var(--green)', display: 'inline-block', marginRight: 5 }} />}{u.name} {u.admin && <span className="tag acc" style={{ marginLeft: 4 }}>admin</span>}{u.disabled && <span className="tag" style={{ marginLeft: 4, color: 'var(--red)' }}>off</span>}</div>
-          <div className="ss">{u.live ? 'training now · ' + u.live.name : u.workouts + ' workouts' + (u.lastWorkout ? ' · last ' + fmtDate(u.lastWorkout) : '') + ' · synced ' + rel(u.lastSync)}</div></div>
+        <div className="grow"><div className="tt">{u.live && <Icon name="dot" style={{ fontSize: 9, color: 'var(--green)', display: 'inline-block', marginRight: 5 }} />}{u.name} {u.admin && <span className="tag acc" style={{ marginLeft: 4 }}>admin</span>}{u.trainer && <span className="tag" style={{ marginLeft: 4, color: 'var(--indigo)' }}>trainer</span>}{u.disabled && <span className="tag" style={{ marginLeft: 4, color: 'var(--red)' }}>off</span>}</div>
+          <div className="ss">{rowSub(u)}</div></div>
         {u.hasPush && <Icon name="bell" title="push enabled" style={{ fontSize: 15, color: 'var(--label-3)' }} />}<Icon name="chevronRight" className="chev" />
       </div>)}
       {users && !users.length && <div className="empty">No users yet.</div>}

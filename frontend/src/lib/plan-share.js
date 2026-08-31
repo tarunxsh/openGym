@@ -164,7 +164,12 @@ export function mergePlan(s, bundle, { schedule } = {}) {
     if (same) { exIdMap[c.id] = same.id; return }
     const nid = uid()
     exIdMap[c.id] = nid
-    s.customEx.push({ id: nid, n: c.n, bp: c.bp, ...(c.desc ? { desc: c.desc } : {}) })
+    // custom:true (with the tg/eq an in-app custom carries) is what marks this as user-created
+    // everywhere it matters: the Edit/Delete affordance keys off it, and — the reason it must be
+    // here — catalogueOnly() drops customs when a trainer imports a plan into a student's context,
+    // because their definition never travels. Merged without the flag, a foreign custom looked
+    // like a catalogue exercise and rode into the student's plan as an id they cannot resolve.
+    s.customEx.push({ id: nid, n: c.n, bp: c.bp, tg: '', eq: 'custom', custom: true, ...(c.desc ? { desc: c.desc } : {}) })
   })
   const ridMap = {}
   bundle.routines.forEach(r => {
